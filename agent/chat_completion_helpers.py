@@ -1089,6 +1089,7 @@ class _RequestClientRegistry:
                 return
             stranger_thread = (
                 request_kind != "stream"
+                and owner_tid is not None
                 and owner_tid != threading.get_ident()
             )
             if stranger_thread:
@@ -2993,6 +2994,9 @@ class _StreamingCall(StreamingWaitMonitor):
         if client is None:
             if retrying_options:
                 raise rejection
+            if self._route_switched_under_request():
+                raise (rejection if rejection is not None
+                       else RuntimeError("Model route switched before stream open"))
             client = self.clients.set_client(
                 self.agent._create_request_openai_client(reason="chat_completion_stream_request", api_kwargs=stream_kwargs))
         self._attempt_request_client = client
@@ -3002,9 +3006,10 @@ class _StreamingCall(StreamingWaitMonitor):
         # messages/tools payload and pays the same client-side walk.
         stream_kwargs = bypass_chat_sdk_request_transform(stream_kwargs, client)
         create = client.chat.completions.create
+        if self._route_switched_under_request():
+            raise (rejection if rejection is not None
+                   else RuntimeError("Model route switched before stream open"))
         if retrying_options:
-            if self._route_switched_under_request():
-                raise rejection
             self._stream_options_retry_sent = True
         return create(**stream_kwargs)
 
@@ -3223,7 +3228,8 @@ class _StreamingCall(StreamingWaitMonitor):
         logger.info("Streaming request returned a final response object instead of an iterator; "
             "switching %s/%s to non-streaming for this session.", self.agent.provider or "unknown",
             self.agent.model or "unknown")
-        self.agent._disable_streaming = True
+        if not self._is_override and not self._route_switched_under_request():
+            self.agent._disable_streaming = True
         choices = final_response.choices
         message = getattr(choices[0] if isinstance(choices, (list, tuple)) and choices else None, "message", None)
         if message is not None:
@@ -3458,7 +3464,8 @@ class _StreamingCall(StreamingWaitMonitor):
         with contentless SSE keepalive frames (a degraded gateway answers every
         streaming request that way, so the retry must change channel to make progress)."""
         if _is_provider_stream_empty_frame_error(e):
-            self.agent._disable_streaming = True
+            if not self._is_override and not self._route_switched_under_request():
+                self.agent._disable_streaming = True
             logger.warning(
                 "Provider stream returned an empty SSE frame (keepalive, no payload) before any "
                 "delta — switching %s/%s to non-streaming for this session.",
@@ -3478,7 +3485,8 @@ class _StreamingCall(StreamingWaitMonitor):
             from agent.bedrock_adapter import is_streaming_access_denied_error
             _is_bedrock_stream_denied = is_streaming_access_denied_error(e)
         if _is_stream_unsupported or _is_bedrock_stream_denied:
-            self.agent._disable_streaming = True
+            if not self._is_override and not self._route_switched_under_request():
+                self.agent._disable_streaming = True
             self.agent._safe_print(
                 "\n⚠  AWS IAM denied bedrock:InvokeModelWithResponseStream. Switching to non-streaming.\n"
                 "   Grant that action to restore streaming output.\n"
