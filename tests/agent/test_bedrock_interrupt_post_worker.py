@@ -1,4 +1,4 @@
-"""Regression: /stop must not be swallowed on the Bedrock streaming path.
+"""Regression coverage for cancellation on the Bedrock streaming path.
 
 Companion to the OpenAI/Anthropic streaming post-worker guard. The Bedrock
 Converse stream callback (bedrock_adapter.stream_converse_with_callbacks) breaks
@@ -8,6 +8,7 @@ agent._interrupt_requested still True. Without a post-worker re-check in the
 poll loop, interruptible_streaming_api_call would return that partial response
 and silently swallow the /stop signal.
 """
+import threading
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -116,3 +117,38 @@ def test_bedrock_stream_returns_normally_when_not_interrupted():
         out = cch.interruptible_streaming_api_call(agent, api_kwargs)
         assert out is resp
         assert provider_stream.closed is True
+
+
+def test_bedrock_late_cache_point_rejection_does_not_reopen_stream(monkeypatch):
+    from agent import bedrock_adapter
+
+    agent = _FakeAgent()
+    agent._turn_model_route = SimpleNamespace(timeout=2.0)
+    release_rejection = threading.Event()
+    calls = []
+
+    def converse_stream(**kwargs):
+        calls.append(threading.current_thread())
+        if len(calls) == 1:
+            assert release_rejection.wait(timeout=5)
+            raise RuntimeError("#/toolConfig/tools/1: extraneous key [cachePoint] is not permitted")
+        return {"stream": []}
+
+    client = SimpleNamespace(converse_stream=converse_stream)
+    monkeypatch.setattr(bedrock_adapter, "_get_bedrock_runtime_client", lambda region: client)
+    monkeypatch.setattr(bedrock_adapter, "_CACHE_POINT_REJECTIONS", {})
+    api_kwargs = {
+        "modelId": agent.model,
+        "toolConfig": {"tools": [{"cachePoint": {"type": "default"}}]},
+    }
+
+    try:
+        with pytest.raises(TimeoutError, match="latency budget"):
+            cch.interruptible_streaming_api_call(agent, api_kwargs)
+    finally:
+        release_rejection.set()
+        if calls:
+            calls[0].join(timeout=5)
+
+    assert len(calls) == 1
+    assert not calls[0].is_alive()

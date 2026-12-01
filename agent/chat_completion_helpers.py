@@ -684,7 +684,9 @@ def _bedrock_reasoning_stale_floor(model_id: object) -> "float | None":
     return next((f for f in map(get_reasoning_stale_timeout_floor, candidates) if f is not None), None)
 
 
-def _bedrock_converse_call(api_kwargs: dict, *, stream: bool, on_stream_denied=None):
+def _bedrock_converse_call(
+    api_kwargs: dict, *, stream: bool, on_stream_denied=None, cancelled: threading.Event | None = None,
+):
     """Pop the Hermes routing keys and call ``converse`` / ``converse_stream`` (boto3
     directly) with the shared recovery: a cachePoint rejection (Nova: toolConfig.tools,
     #97281) drops the marker and resends once inside the same attempt; a streaming IAM
@@ -704,6 +706,8 @@ def _bedrock_converse_call(api_kwargs: dict, *, stream: bool, on_stream_denied=N
     except Exception as exc:
         retry_kwargs = recover_from_cache_point_rejection(exc, api_kwargs)
         if retry_kwargs is not None:
+            if cancelled is not None and cancelled.is_set():
+                raise InterruptedError("Bedrock stream was cancelled") from exc
             return finish(method(**retry_kwargs))
         if on_stream_denied is not None and is_streaming_access_denied_error(exc):
             return on_stream_denied(client, api_kwargs, exc)
@@ -2531,7 +2535,10 @@ class _BedrockStream:
         return _on
 
     def _open_stream(self, next_api_kwargs: dict[str, Any]):
-        return _bedrock_converse_call(dict(next_api_kwargs), stream=True, on_stream_denied=self._fall_back_to_converse)
+        return _bedrock_converse_call(
+            dict(next_api_kwargs), stream=True, on_stream_denied=self._fall_back_to_converse,
+            cancelled=self.cancelled,
+        )
 
     def _fall_back_to_converse(self, client, final_kwargs: dict, exc: Exception):
         # InvokeModel-only IAM policies cannot stream; fall back inside the same Relay
@@ -2779,7 +2786,9 @@ class _StreamingCall(StreamingWaitMonitor):
 
     def _live_route(self) -> tuple:
         agent = self.agent
-        return tuple(str(getattr(agent, attr, "") or "") for attr in ("model", "provider", "base_url", "api_mode"))
+        wire = tuple(str(getattr(agent, attr, "") or "") for attr in ("model", "provider", "base_url", "api_mode"))
+        route = getattr(agent, "_turn_model_route", None)
+        return (*wire, route, getattr(route, "target", None))
 
     def _route_switched_under_request(self) -> bool:
         """True once ``/model`` (``switch_model``) re-pointed the agent while this request was in
@@ -3468,9 +3477,7 @@ class _StreamingCall(StreamingWaitMonitor):
                 self.result["error"] = e
                 return False
             # Hand the compatibility retry back to the caller before another wire request.
-            self._stream_options_rejected = True
-            logger.info("Endpoint rejected stream_options (HTTP %s); retrying without it for this session.",
-                        getattr(e, "status_code", None))
+            self._stream_options_rejection = e
             self._cancel_current_stream_attempt("stream_options_rejected_retry")
             self.clients.close_once("stream_options_rejected_retry")
             return False
@@ -3795,15 +3802,20 @@ class _StreamingCall(StreamingWaitMonitor):
         deadline = time.monotonic() + timeout if timeout is not None else None
         self._max_stream_retries = env_int("HERMES_STREAM_RETRIES", 2)
         self._network_attempt = -1
-        self._stream_options_rejected = False
+        self._stream_options_rejection = None
         self._run_monitored(deadline)
-        if self._stream_options_rejected:
-            self.agent._stream_options_unsupported = True
+        if (rejection := self._stream_options_rejection) is not None:
+            if self._route_switched_under_request():
+                raise rejection
             if self.on_stream_options_rejected is not None:
                 self.on_stream_options_rejected()
+                if self._route_switched_under_request():
+                    raise rejection
+            logger.info("Endpoint rejected stream_options (HTTP %s); retrying without it for this session.",
+                        getattr(rejection, "status_code", None))
+            self.agent._stream_options_unsupported = True
             # The compatibility retry shares the deadline and does not spend a network retry.
             self._network_attempt -= 1
-            self._stream_options_rejected = False
             self._run_monitored(deadline)
         if self.result["error"] is not None:
             if self.deltas_were_sent["yes"] and getattr(self.agent, "_turn_model_route", None) is None:

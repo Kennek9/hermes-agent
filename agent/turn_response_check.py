@@ -16,6 +16,7 @@ from typing import Any, Dict, Optional
 from agent.error_classifier import FailoverReason
 from agent.turn_api_call import stop_thinking_spinner
 from agent.turn_failure_copy import invalid_response_failure_reason, provider_label_for, site_copy, stamp_failure
+from agent.turn_response_intake import _fire_post_api_request_hook
 from agent.turn_truncation import handle_content_policy_refusal, recover_from_truncation
 from agent.turn_usage import record_response_usage
 
@@ -136,7 +137,7 @@ def check_api_response(
             api_kwargs=api_kwargs, active_system_prompt=active_system_prompt,
             conversation_history=conversation_history, retry_count=retry_count,
             max_retries=max_retries, compression_attempts=compression_attempts,
-            api_call_count=api_call_count, api_request_id=api_request_id,
+            api_call_count=api_call_count, api_request_id=api_request_id, logical_request_id=logical_request_id,
             api_start_time=api_start_time, api_duration=api_duration,
             effective_task_id=effective_task_id, turn_id=turn_id,
         )
@@ -240,10 +241,10 @@ def retry_invalid_response(
     agent: Any, *, response: Any, error_details: Any, _retry: Any, thinking_spinner: Any,
     messages: Any, api_messages: Any, api_kwargs: Any, active_system_prompt: Any,
     conversation_history: Any, retry_count: Any, max_retries: Any, compression_attempts: Any,
-    api_call_count: Any, api_request_id: Any, api_start_time: Any, api_duration: Any,
+    api_call_count: Any, api_request_id: Any, logical_request_id: Any, api_start_time: Any, api_duration: Any,
     effective_task_id: Any, turn_id: Any,
 ) -> InvalidResponseVerdict:
-    """Malformed/empty provider response: fire the error hook, stop the spinner, eager
+    """Malformed/empty provider response: fire failure hooks, stop the spinner, eager
     fallback (empty responses often mean rate limiting), terminal result at max retries,
     else jittered backoff that preserves a pending redirect."""
     from agent.conversation_loop import _arm_fallback_restart
@@ -259,13 +260,20 @@ def retry_invalid_response(
             compression_attempts=compression_attempts, result=result,
         )
 
+    reason = "invalid_response"
     agent._invoke_api_request_error_hook(
         task_id=effective_task_id, turn_id=turn_id, api_request_id=api_request_id,
         api_call_count=api_call_count, api_start_time=api_start_time, api_kwargs=api_kwargs,
         error_type="InvalidAPIResponse",
         error_message=", ".join(error_details) or "Invalid API response",
         status_code=getattr(getattr(response, "error", None), "code", None),
-        retry_count=retry_count, max_retries=max_retries, retryable=True, reason="invalid_response",
+        retry_count=retry_count, max_retries=max_retries, retryable=True, reason=reason,
+    )
+    _fire_post_api_request_hook(
+        agent, None, None, None, api_messages=api_messages, api_call_count=api_call_count,
+        api_duration=api_duration, api_start_time=api_start_time,
+        api_request_id=api_request_id, logical_request_id=logical_request_id,
+        effective_task_id=effective_task_id, turn_id=turn_id, api_mode=agent.api_mode, error_kind=reason,
     )
     # Retry status is buffered and only surfaced if every retry+fallback exhausts.
     thinking_spinner = stop_thinking_spinner(agent, thinking_spinner)

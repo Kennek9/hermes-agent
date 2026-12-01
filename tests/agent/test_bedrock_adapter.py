@@ -1387,10 +1387,14 @@ class TestAgentBedrockStreamRecovery:
             "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
         }
         _bedrock_runtime_client_cache["us-east-1"] = client
-        agent = SimpleNamespace(_disable_streaming=False, _safe_print=MagicMock(), model="m", provider="bedrock")
+        agent = SimpleNamespace(
+            _disable_streaming=False, _interrupt_requested=False, _safe_print=MagicMock(),
+            model="m", provider="bedrock", reasoning_callback=None, stream_delta_callback=None,
+            _has_stream_consumers=lambda: False, _fire_tool_gen_started=MagicMock(),
+        )
         stream = _BedrockStream(agent, dict(self._KW), on_first_delta=None)
 
-        result = stream._open_stream(dict(self._KW))
+        result = stream.run()
 
         client.converse.assert_called_once()
         assert "__bedrock_region__" not in client.converse.call_args.kwargs

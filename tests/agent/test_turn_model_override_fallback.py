@@ -361,6 +361,50 @@ def test_stream_options_retry_emits_failure_before_reopening_stream(make_agent, 
     assert "-private-" not in repr(post)
 
 
+@pytest.mark.parametrize("switch_in_callback", [False, True])
+def test_stream_options_retry_aborts_after_route_switch(monkeypatch, switch_in_callback):
+    from agent.chat_completion_helpers import _StreamingCall
+
+    agent = SimpleNamespace(
+        model="old-model", provider="custom", base_url="https://old.example/v1",
+        api_mode="chat_completions", _interrupt_requested=False, _stream_options_unsupported=False,
+    )
+    error = ValueError("Unknown field stream_options")
+    error.status_code = 400
+    wire_models = []
+    callbacks = []
+
+    def on_rejected():
+        callbacks.append(True)
+        if switch_in_callback:
+            agent.model = "new-model"
+
+    call = _StreamingCall(agent, {"model": agent.model}, None, on_stream_options_rejected=on_rejected)
+
+    def request_stream(attempt_id):
+        wire_models.append(agent.model)
+        if len(wire_models) > 1:
+            pytest.fail("Compatibility retry opened a stream after a route switch")
+        raise error
+
+    def run_monitored(deadline):
+        call._call()
+        if not switch_in_callback:
+            agent._turn_model_route = SimpleNamespace(timeout=None)
+
+    monkeypatch.setattr(call, "_resolve_stale_timeout", lambda: None)
+    monkeypatch.setattr(call, "_run_monitored", run_monitored)
+    monkeypatch.setattr(call, "_call_wire", request_stream)
+
+    with pytest.raises(ValueError) as caught:
+        call.run()
+
+    assert caught.value is error
+    assert wire_models == ["old-model"]
+    assert callbacks == ([True] if switch_in_callback else [])
+    assert agent._stream_options_unsupported is False
+
+
 @pytest.mark.parametrize("bedrock_default", [True, False])
 def test_bedrock_override_restores_default_region_and_guardrail(make_agent, monkeypatch, bedrock_default):
     from agent import bedrock_adapter

@@ -76,9 +76,11 @@ def test_post_api_request_preserves_reported_zero_and_omits_content(monkeypatch,
     assert "-private-" not in repr(receipt)
 
 
-def test_default_retries_emit_sanitized_attempts_under_one_logical_request(monkeypatch, tmp_path):
+@pytest.mark.parametrize("second_error", ["server_error", "invalid_response"])
+def test_default_retries_emit_sanitized_attempts_under_one_logical_request(monkeypatch, tmp_path, second_error):
     monkeypatch.setattr("agent.model_metadata.get_model_context_length", lambda *a, **kw: 128_000)
     monkeypatch.setattr("agent.turn_api_error.interruptible_backoff_sleep", lambda *a, **kw: None)
+    monkeypatch.setattr("agent.retry_utils.jittered_backoff", lambda *a, **kw: 0.0)
     events = {"pre_api_request": [], "post_api_request": []}
     order = []
 
@@ -97,7 +99,8 @@ def test_default_retries_emit_sanitized_attempts_under_one_logical_request(monke
     )
     agent.base_url += "?token=url-private-key"
     agent._disable_streaming = True
-    responses = iter((429, 500, None))
+    invalid_response = NS(choices=[], error=NS(message="provider-private-error"))
+    responses = iter((429, 500 if second_error == "server_error" else invalid_response, None))
 
     class Rejection(Exception):
         def __init__(self, status_code):
@@ -105,8 +108,11 @@ def test_default_retries_emit_sanitized_attempts_under_one_logical_request(monke
             super().__init__("provider-private-error echoed receipt-private-key")
 
     def respond(kwargs):
-        if status := next(responses):
-            raise Rejection(status)
+        response = next(responses)
+        if isinstance(response, int):
+            raise Rejection(response)
+        if response is not None:
+            return response
         return NS(model="reported", choices=[NS(message=NS(content="Success", tool_calls=None), finish_reason="stop")])
 
     monkeypatch.setattr(agent, "_interruptible_api_call", respond)
@@ -116,7 +122,7 @@ def test_default_retries_emit_sanitized_attempts_under_one_logical_request(monke
         agent.close()
 
     post = events["post_api_request"]
-    assert [receipt["error_kind"] for receipt in post] == ["rate_limit", "server_error", None]
+    assert [receipt["error_kind"] for receipt in post] == ["rate_limit", second_error, None]
     assert [name for name in order if name in {"api_request_error", "post_api_request"}] == [
         "api_request_error", "post_api_request", "api_request_error", "post_api_request", "post_api_request",
     ]
