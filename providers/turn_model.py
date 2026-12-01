@@ -1,8 +1,9 @@
 """Validated model targets for one runtime turn."""
 
 from dataclasses import dataclass
-import os
 import re
+
+from agent.secret_scope import get_secret
 
 
 class InvalidModelOverride(ValueError):
@@ -42,7 +43,7 @@ class ModelTarget:
     def credential(self):
         if self.api_key_env is None:
             return None
-        key = os.environ.get(self.api_key_env)
+        key = get_secret(self.api_key_env)
         if not key:
             raise ValueError("Model override credential is unavailable")
         return key

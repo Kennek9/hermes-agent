@@ -1,7 +1,7 @@
 """Native Slack submission and feedback dispatch through the Bolt listener registry."""
 
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, call
 
 import pytest
 from slack_bolt.async_app import AsyncApp
@@ -9,6 +9,7 @@ from slack_bolt.authorization import AuthorizeResult
 from slack_bolt.request.async_request import AsyncBoltRequest
 
 from gateway.config import PlatformConfig
+from gateway.run import GatewayRunner
 from hermes_cli import plugins
 from plugins.platforms.slack.adapter import SlackAdapter
 
@@ -40,9 +41,21 @@ async def dispatch(adapter, body):
 
 
 @pytest.mark.asyncio
-async def test_modal_submissions_receive_the_exact_client_and_ack(slack):
-    adapter, ctx, client = slack
+@pytest.mark.parametrize(("installed_team", "expected_team"), [(None, "TKNOWN"), ("TCONNECTED", "TCONNECTED"), ("TUNKNOWN", None)])
+async def test_modal_submissions_receive_the_exact_client_and_ack(slack, monkeypatch, installed_team, expected_team):
+    adapter, ctx, _ = slack
     seen = []
+    authorization_teams = []
+    adapter._team_clients["TCONNECTED"] = SimpleNamespace()
+    runner = GatewayRunner.__new__(GatewayRunner)
+    runner.config = SimpleNamespace(multiplex_profiles=False)
+
+    def authorize(source):
+        authorization_teams.append(source.scope_id)
+        return source.user_id == "UALLOWED"
+
+    monkeypatch.setattr(runner, "_is_user_authorized", authorize)
+    adapter.set_authorization_check(runner._make_adapter_auth_check(adapter.platform))
 
     async def handle(ack, body, view, *, client):
         seen.append((body, view, client))
@@ -52,14 +65,42 @@ async def test_modal_submissions_receive_the_exact_client_and_ack(slack):
     adapter._register_bolt_handlers()
     adapter.rewire_plugin_handlers()
     view = {"id": "V1", "type": "modal", "callback_id": "demo-modal", "state": {"values": {}}}
+    if installed_team is not None:
+        view["app_installed_team_id"] = installed_team
     body = {"type": "view_submission", "team": {"id": "TKNOWN"}, "user": {"id": "UALLOWED"}, "view": view}
     result = await dispatch(adapter, body)
-    assert result.status == 200 and "Required" in result.body
-    assert seen == [(body, view, client)]
+    assert result.status == 200
+    if expected_team is None:
+        assert seen == authorization_teams == []
+        return
+
+    assert "Required" in result.body
+    assert seen == [(body, view, adapter._team_clients[expected_team])]
+    assert (await dispatch(adapter, {**body, "user": {"id": "UOTHER"}})).status == 200
+    assert authorization_teams == [expected_team, expected_team]
     assert (await dispatch(adapter, {**body, "type": "view_closed"})).status == 404
     handle_registration.dispose()
     assert (await dispatch(adapter, body)).status == 200
     assert len(seen) == 1
+
+
+@pytest.mark.asyncio
+async def test_plugin_thread_status_sends_localized_display_and_clear_through_assistant_api(slack, monkeypatch):
+    adapter, _, client = slack
+    monkeypatch.setattr("plugins.platforms.slack.adapter._AGENT_SESSIONS_SUPPORTED", True)
+    client.assistant_threads_setStatus = AsyncMock(return_value={"ok": True})
+    client.agents_sessions_setStatus = AsyncMock(return_value={"ok": True})
+
+    for status in ("正在检索相关文档与频道记录...", "", "processing"):
+        assert await adapter.set_plugin_thread_status("TKNOWN", "CCHAN", "1000.1", status)
+    assert client.assistant_threads_setStatus.await_args_list == [
+        call(channel_id="CCHAN", thread_ts="1000.1", status=status)
+        for status in ("正在检索相关文档与频道记录...", "", "processing")
+    ]
+    client.agents_sessions_setStatus.assert_not_awaited()
+    assert not await adapter.set_plugin_thread_status("TKNOWN", "CCHAN", "1000.1", "", lifecycle=True)
+    assert await adapter.set_plugin_thread_status("TKNOWN", "CCHAN", "1000.1", "processing", lifecycle=True)
+    client.agents_sessions_setStatus.assert_awaited_once_with(channel_id="CCHAN", thread_ts="1000.1", status="processing")
 
 
 @pytest.mark.asyncio

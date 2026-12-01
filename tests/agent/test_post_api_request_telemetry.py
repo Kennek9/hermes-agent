@@ -74,3 +74,57 @@ def test_post_api_request_preserves_reported_zero_and_omits_content(monkeypatch,
     assert receipt["moa_references"] == [{"model": "advisor", "output": None}]
     assert receipt["base_url"] == "http://127.0.0.1:9/v1"
     assert "-private-" not in repr(receipt)
+
+
+def test_default_retries_emit_sanitized_attempts_under_one_logical_request(monkeypatch, tmp_path):
+    monkeypatch.setattr("agent.model_metadata.get_model_context_length", lambda *a, **kw: 128_000)
+    monkeypatch.setattr("agent.turn_api_error.interruptible_backoff_sleep", lambda *a, **kw: None)
+    events = {"pre_api_request": [], "post_api_request": []}
+    order = []
+
+    def hook(name, **kwargs):
+        order.append(name)
+        if name in events:
+            events[name].append(kwargs)
+        return []
+
+    monkeypatch.setattr(lifecycle, "has_hook", lambda name: name in events or name == "api_request_error")
+    monkeypatch.setattr(lifecycle, "invoke_hook", hook)
+    agent = AIAgent(
+        model="requested", provider="custom", api_key="receipt-private-key", base_url="http://127.0.0.1:9/v1",
+        api_mode="chat_completions", quiet_mode=True, enabled_toolsets=["file"],
+        skip_context_files=True, skip_memory=True, skip_background_review=True, cwd=str(tmp_path),
+    )
+    agent.base_url += "?token=url-private-key"
+    agent._disable_streaming = True
+    responses = iter((429, 500, None))
+
+    class Rejection(Exception):
+        def __init__(self, status_code):
+            self.status_code = status_code
+            super().__init__("provider-private-error echoed receipt-private-key")
+
+    def respond(kwargs):
+        if status := next(responses):
+            raise Rejection(status)
+        return NS(model="reported", choices=[NS(message=NS(content="Success", tool_calls=None), finish_reason="stop")])
+
+    monkeypatch.setattr(agent, "_interruptible_api_call", respond)
+    try:
+        assert agent.run_conversation("user-private-message")["final_response"] == "Success"
+    finally:
+        agent.close()
+
+    post = events["post_api_request"]
+    assert [receipt["error_kind"] for receipt in post] == ["rate_limit", "server_error", None]
+    assert [name for name in order if name in {"api_request_error", "post_api_request"}] == [
+        "api_request_error", "post_api_request", "api_request_error", "post_api_request", "post_api_request",
+    ]
+    attempt_ids = [receipt["api_request_id"] for receipt in post]
+    assert len(set(attempt_ids)) == 3
+    assert [receipt["api_request_id"] for receipt in events["pre_api_request"]] == attempt_ids
+    assert {receipt["logical_request_id"] for receipt in events["pre_api_request"] + post} == {attempt_ids[0]}
+    assert post[0]["ended_at"] <= post[1]["started_at"] <= post[1]["ended_at"] <= post[2]["started_at"]
+    assert all(receipt["base_url"] == "http://127.0.0.1:9/v1" for receipt in post)
+    assert all(receipt["response_model"] is None and receipt["input_tokens"] is None for receipt in post[:2])
+    assert "-private-" not in repr(post)

@@ -2502,6 +2502,7 @@ class _BedrockStream:
         # so on_event stamps every event and the poll loop trips a watchdog on a long gap.
         self.started_at = time.time()
         self.last_event = self.started_at
+        self.deadline = None
         # Read (not popped): the worker's own pop inside _open_stream must
         # still resolve the same region.
         self.region = api_kwargs.get("__bedrock_region__", "us-east-1")
@@ -2550,9 +2551,12 @@ class _BedrockStream:
             writer_token = {"value": None}
 
             def _stream_created(_stream: Any) -> None:
-                writer_token["value"] = claim_stream_writer(agent)
+                if self.deadline is None or time.monotonic() < self.deadline:
+                    writer_token["value"] = claim_stream_writer(agent)
 
             def _accept_event(_event: Any) -> bool:
+                if self.deadline is not None and time.monotonic() >= self.deadline:
+                    return False
                 token = writer_token["value"]
                 return token is None or stream_writer_is_current(agent, token)
 
@@ -2623,11 +2627,17 @@ class _BedrockStream:
             f"— aborting stalled stream so the retry/fallback path can recover.")
 
     def _poll(self):
+        route = getattr(self.agent, "_turn_model_route", None)
+        timeout = route.timeout if route is not None else None
+        self.deadline = time.monotonic() + timeout if timeout is not None else None
         t = threading.Thread(target=_context_thread_target(self._worker), daemon=True)
         t.start()
         while t.is_alive():
-            t.join(timeout=0.3)
+            remaining = self.deadline - time.monotonic() if self.deadline is not None else 0.3
+            t.join(timeout=max(0.0, min(0.3, remaining)))
             self._raise_if_interrupted("Agent interrupted during Bedrock API call", worker=t)
+            if self.deadline is not None and time.monotonic() >= self.deadline:
+                raise TimeoutError("Model request exceeded its latency budget")
             stale_elapsed = time.time() - self.last_event
             if stale_elapsed > self.stale_timeout:
                 self._on_stale(stale_elapsed)
@@ -3427,25 +3437,11 @@ class _StreamingCall(StreamingWaitMonitor):
         """Classify a failed attempt: True = retry; False = stop with
         ``result["error"]`` set (unless our own interrupt force-closed the
         socket). Runs inside the ``except`` so ``logger.exception`` works."""
-        import httpx as _httpx
-        if getattr(self.agent, "_turn_model_route", None) is not None:
-            # The ordered turn route owns classification, retries, and safe diagnostics.
-            self.result["error"] = e
-            return False
         # Our own interrupt force-close: no retry/fallback/"reconnecting" (the
         # poll loop raises InterruptedError).
         if self._request_cancelled["value"]:
             logger.debug("Streaming worker caught %s after request cancellation — exiting without retry.", type(e).__name__)
             return False
-        _is_timeout = isinstance(e, (_httpx.ReadTimeout, _httpx.ConnectTimeout, _httpx.PoolTimeout))
-        # ReadError: abort/reset mid-body (stale-kill shutdown under a parked reader,
-        # ECONNRESET) — the retry loop owns recovery.
-        _is_conn_err = isinstance(e, (_httpx.ConnectError, _httpx.ReadError, _httpx.RemoteProtocolError, ConnectionError))
-        _is_stream_parse_err = self.agent._is_provider_stream_parse_error(e)
-        _is_empty_stream = isinstance(e, EmptyStreamError)
-        _is_sse_conn_err = not _is_timeout and not _is_conn_err and _is_sse_connection_error(e)
-        _is_transient = _is_timeout or _is_conn_err or _is_sse_conn_err or _is_stream_parse_err
-
         if not self.deltas_were_sent["yes"] and not getattr(self.agent, "_stream_options_unsupported", False) and _rejects_stream_options(e):
             # Nothing streamed yet: drop the usage extension for this session and re-open.
             self.agent._stream_options_unsupported = True
@@ -3455,6 +3451,21 @@ class _StreamingCall(StreamingWaitMonitor):
             self._cancel_current_stream_attempt("stream_options_rejected_retry")
             self.clients.close_once("stream_options_rejected_retry")
             return True
+
+        if getattr(self.agent, "_turn_model_route", None) is not None:
+            # The ordered turn route owns classification, retries, and safe diagnostics.
+            self.result["error"] = e
+            return False
+
+        import httpx as _httpx
+        _is_timeout = isinstance(e, (_httpx.ReadTimeout, _httpx.ConnectTimeout, _httpx.PoolTimeout))
+        # ReadError: abort/reset mid-body (stale-kill shutdown under a parked reader,
+        # ECONNRESET) — the retry loop owns recovery.
+        _is_conn_err = isinstance(e, (_httpx.ConnectError, _httpx.ReadError, _httpx.RemoteProtocolError, ConnectionError))
+        _is_stream_parse_err = self.agent._is_provider_stream_parse_error(e)
+        _is_empty_stream = isinstance(e, EmptyStreamError)
+        _is_sse_conn_err = not _is_timeout and not _is_conn_err and _is_sse_connection_error(e)
+        _is_transient = _is_timeout or _is_conn_err or _is_sse_conn_err or _is_stream_parse_err
 
         if self.deltas_were_sent["yes"]:
             _partial_tool_in_flight = bool(self.result.get("partial_tool_names")) or self.provider_tool_in_flight["yes"]

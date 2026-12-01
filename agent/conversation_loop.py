@@ -1377,6 +1377,8 @@ class _LoopState:
     response: Any = None  # None when every retry failed
     api_kwargs: Any = None  # None until built; read by the except handlers
     api_request_id: Any = None
+    logical_request_id: str = ""
+    api_attempt_count: int = 0
     _original_api_kwargs: Any = None
     _llm_middleware_trace: Any = None
     api_duration: Any = None
@@ -1428,6 +1430,13 @@ def _run_api_retry_loop(agent, s: _LoopState) -> Optional[Dict[str, Any]]:
             return _ng.result
         if _ng.action == "break":
             return None
+        s.api_attempt_count += 1
+        # Keep the first attempt's ID stable for existing hook consumers.
+        s.api_request_id = agent._current_api_request_id = (
+            s.logical_request_id if s.api_attempt_count == 1
+            else f"{s.logical_request_id}:attempt:{s.api_attempt_count}"
+        )
+        s.api_start_time = time.time()
         try:
             _run_phase(build_api_request, agent, s)
             if _run_phase(perform_api_call, agent, s).action == "break":
@@ -1573,15 +1582,13 @@ def _run_conversation_turn(
             continue
         _run_phase(announce_api_call, agent, s)
 
-        s.api_start_time, s.retry_count, s.max_retries = time.time(), 0, agent._api_max_retries
+        s.retry_count, s.max_retries = 0, agent._api_max_retries
         s._retry, s.finish_reason, s.response, s.api_kwargs = TurnRetryState(), "stop", None, None
         request_id = f"{s.turn_id}:api:{s.api_call_count}"
-        route = getattr(agent, "_turn_model_route", None)
-        if route is not None:
+        if request_id != s.logical_request_id:
+            s.logical_request_id, s.api_attempt_count = request_id, 0
+        if getattr(agent, "_turn_model_route", None) is not None:
             s.max_retries = max(s.max_retries, 3)
-            if route.fallback_from_model is not None:
-                request_id += f":route:{s.restart_count}"
-        s.api_request_id = agent._current_api_request_id = request_id
 
         early_result = _run_api_retry_loop(agent, s)
         if early_result is not None:

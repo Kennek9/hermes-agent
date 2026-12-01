@@ -1788,13 +1788,12 @@ class SlackAdapter(BasePlatformAdapter):
                 self._app.view_submission(callback_id)(self._dispatch_plugin_view_submission)
                 self._plugin_shortcuts_wired.add(key)
 
-    def _verified_plugin_interaction_client(self, body):
-        team = self._event_team_id(body)
-        client = self._team_clients.get(team)
+    def _verified_plugin_interaction_client(self, body, *, team_id):
+        client = self._team_clients.get(team_id)
         channel = (body.get("channel") or {}).get("id", "")
         user = (body.get("user") or {}).get("id", "")
-        if not team or client is None or not self._is_interactive_user_authorized(
-            user, channel_id=channel, team_id=team,
+        if not team_id or client is None or not self._is_interactive_user_authorized(
+            user, channel_id=channel, team_id=team_id,
         ):
             return None
         return client
@@ -1802,7 +1801,9 @@ class SlackAdapter(BasePlatformAdapter):
     async def _dispatch_turn_feedback(self, ack, body, action):
         from hermes_cli.plugins import get_plugin_manager
 
-        if action.get("value") in ("positive", "negative") and self._verified_plugin_interaction_client(body) is not None:
+        if action.get("value") in ("positive", "negative") and self._verified_plugin_interaction_client(
+            body, team_id=self._event_team_id(body),
+        ) is not None:
             for action_id, callback, owner in reversed(get_plugin_manager().get_slack_action_handlers()):
                 if action_id == FEEDBACK_ACTION_ID:
                     try:
@@ -1813,10 +1814,11 @@ class SlackAdapter(BasePlatformAdapter):
                         break
         await ack()
 
-    async def _dispatch_plugin_view_submission(self, ack, body, view):
+    async def _dispatch_plugin_view_submission(self, ack, body, view, context):
         from hermes_cli.plugins import get_plugin_manager
 
-        client = self._verified_plugin_interaction_client(body)
+        # Bolt resolves the installation team for Slack Connect modals.
+        client = self._verified_plugin_interaction_client(body, team_id=context.team_id)
         if client is not None:
             for callback_id, callback, owner in reversed(get_plugin_manager().get_slack_view_handlers()):
                 if callback_id == view.get("callback_id"):
@@ -2312,18 +2314,22 @@ class SlackAdapter(BasePlatformAdapter):
             raise
 
     async def set_plugin_thread_status(
-        self, workspace_id: str, channel_id: str, thread_ts: str, status: str,
+        self, workspace_id: str, channel_id: str, thread_ts: str, status: str, *, lifecycle: bool = False,
     ) -> bool:
-        """Set or clear status with the existing SDK-version compatibility and exact client."""
+        """Set or clear display text. An explicit lifecycle update requires a Slack enum."""
         if self._outbound_blocked(channel_id, "plugin thread status for"):
             return False
         client = self._team_clients.get(workspace_id)
         if client is None:
             return False
         try:
-            response = await _session_status_method(client)(
-                channel_id=channel_id, thread_ts=thread_ts, status=status,
-            )
+            if lifecycle:
+                method = getattr(client, "agents_sessions_setStatus", None)
+                if status not in ("active", "processing", "suspended", "closed") or not callable(method):
+                    return False
+            else:
+                method = client.assistant_threads_setStatus
+            response = await method(channel_id=channel_id, thread_ts=thread_ts, status=status)
             return bool(response.get("ok", False))
         except Exception:
             logger.debug("[Slack] Plugin thread status unavailable")
@@ -5781,7 +5787,7 @@ class SlackAdapter(BasePlatformAdapter):
         # handler is a profile closure with no ``__self__`` (#72657, same class as Telegram's #86296).
         if getattr(self, "_authorization_check", None) is not None:
             injected = self._is_sender_authorized(
-                normalized_user_id, chat_type, str(channel_id or ""))
+                normalized_user_id, chat_type, str(channel_id or ""), scope_id=team_id or None)
             if injected is not None:
                 return injected
         auth_fn = self._runner_auth_fn()

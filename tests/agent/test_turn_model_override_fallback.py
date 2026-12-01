@@ -2,7 +2,9 @@
 
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 
 import pytest
 
@@ -25,8 +27,31 @@ def route_server():
             calls.append((self.path, payload["model"], self.headers.get("Authorization"), self.headers.get("x-api-key")))
             model = payload["model"]
             status = {"busy": 429, "overloaded": 503, "timeout": 504}.get(model, 200)
-            if status != 200:
+            if model == "strict-stream" and "stream_options" in payload:
+                status = 400
+                body = {"error": {"message": "Unknown field stream_options"}}
+            elif status != 200:
                 body = {"error": {"message": "temporary failure"}}
+            elif payload.get("stream") and self.path.endswith("/chat/completions"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                try:
+                    if model == "stalled-stream":
+                        # Keep the socket alive without delivering model chunks.
+                        for _ in range(100):
+                            self.wfile.write(b": ping\n\n")
+                            time.sleep(0.02)
+                        return
+                    chunk = {
+                        "id": "chatcmpl-1", "object": "chat.completion.chunk", "model": "served-chat",
+                        "choices": [{"index": 0, "delta": {"role": "assistant", "content": "Chat reply"},
+                                     "finish_reason": "stop"}],
+                    }
+                    self.wfile.write(f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode())
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                return
             elif self.path.endswith("/messages"):
                 body = {
                     "id": "msg_1", "type": "message", "role": "assistant", "model": "served-claude",
@@ -69,10 +94,11 @@ def make_agent(tmp_path, monkeypatch, route_server):
     url, _ = route_server
 
     def make(**kwargs):
+        defaults = {"model": "default-model", "provider": "custom", "api_key": "default-key",
+                    "base_url": url + "/v1", "api_mode": "chat_completions"}
         agent = AIAgent(
-            model="default-model", provider="custom", api_key="default-key", base_url=url + "/v1",
-            api_mode="chat_completions", quiet_mode=True, enabled_toolsets=["file"],
-            skip_context_files=True, skip_memory=True, skip_background_review=True, cwd=str(tmp_path), **kwargs,
+            quiet_mode=True, enabled_toolsets=["file"], skip_context_files=True, skip_memory=True,
+            skip_background_review=True, cwd=str(tmp_path), **(defaults | kwargs),
         )
         agent._disable_streaming = True
         agents.append(agent)
@@ -126,6 +152,7 @@ def test_hook_target_and_three_ordered_cross_provider_fallbacks(make_agent, rout
     post = [kw for name, kw in receipts if name == "post_api_request"]
     assert [event["error_kind"] for event in post] == ["rate_limit", "overloaded", "server_error", None]
     assert len({event["api_request_id"] for event in post}) == 4
+    assert len({event["logical_request_id"] for event in post}) == 1
     assert post[-1]["fallback_used"] is True
     assert post[-1]["fallback_from_model"] == "busy"
     assert post[-1]["model"] == "claude-override"
@@ -230,3 +257,168 @@ def test_provider_success_status_with_content_filter_is_terminal(make_agent, rou
         agent.run_conversation("Prompt", model_override=configured)
     assert [call[1] for call in requests] == ["filtered"]
     assert agent.model == "default-model"
+
+
+def test_model_targets_use_active_profile_credentials(make_agent, route_server, monkeypatch, tmp_path):
+    from agent.secret_scope import set_multiplex_active, set_secret_scope, reset_secret_scope
+    from gateway.run import _profile_runtime_scope
+
+    url, requests = route_server
+    a, b = tmp_path / "profile-a", tmp_path / "profile-b"
+    for home, shared in ((a, "key-a"), (b, "key-b")):
+        home.mkdir()
+        (home / ".env").write_text(f"OVERRIDE_SHARED_KEY={shared}\n" + (
+            "OVERRIDE_PROFILE_KEY=b-only\n" if home == b else ""
+        ))
+    monkeypatch.setenv("OVERRIDE_SHARED_KEY", "launcher-key")
+    monkeypatch.delenv("OVERRIDE_PROFILE_KEY", raising=False)
+    agents = {}
+    set_multiplex_active(True)
+    try:
+        for home in (a, b, a):
+            with _profile_runtime_scope(home, hydrate_secrets=False):
+                if home not in agents:
+                    agents[home] = make_agent()
+                agent = agents[home]
+                env = "OVERRIDE_PROFILE_KEY" if home == b else "OVERRIDE_SHARED_KEY"
+                override = {"model": "scoped-model", "api_key_env": env}
+                assert agent.run_conversation("Prompt", model_override=override)["final_response"] == "Chat reply"
+                if home == b:
+                    override["api_key_env"] = "OVERRIDE_SHARED_KEY"
+                    assert agent.run_conversation("Shared key", model_override=override)["final_response"] == "Chat reply"
+
+                    # Rotate the same target after activation, before the first request is built.
+                    from agent.turn_api_request import TurnModelRoute
+                    activate = TurnModelRoute.activate
+                    token = None
+
+                    def activate_then_rotate(route, agent, **kwargs):
+                        nonlocal token
+                        activate(route, agent, **kwargs)
+                        if token is None:
+                            token = set_secret_scope({"OVERRIDE_SHARED_KEY": "key-b-rotated"}, profile_home=b)
+
+                    with monkeypatch.context() as patch:
+                        patch.setattr(TurnModelRoute, "activate", activate_then_rotate)
+                        try:
+                            assert agent.run_conversation("Rotated key", model_override=override)["final_response"] == "Chat reply"
+                        finally:
+                            if token is not None:
+                                reset_secret_scope(token)
+    finally:
+        set_multiplex_active(False)
+    assert [call[2] for call in requests] == [
+        "Bearer key-a", "Bearer b-only", "Bearer key-b", "Bearer key-b-rotated", "Bearer key-a",
+    ]
+
+
+@pytest.mark.parametrize("original_streak", [0, 1])
+def test_stale_override_stream_does_not_block_fallback_or_default(
+    make_agent, route_server, monkeypatch, original_streak,
+):
+    url, requests = route_server
+    monkeypatch.setenv("HERMES_STREAM_STALE_GIVEUP", "1")
+    agent = make_agent()
+    agent._disable_streaming = False
+    agent._consecutive_stale_streams = original_streak
+    override = target(url, "stalled-stream", max_latency_ms=250, fallback_targets=[target(url, "healthy-stream")])
+    assert agent.run_conversation("Prompt", model_override=override)["final_response"] == "Chat reply"
+    assert agent._consecutive_stale_streams == original_streak
+    monkeypatch.setenv("HERMES_STREAM_STALE_GIVEUP", str(original_streak + 1))
+    assert agent.run_conversation("Next prompt")["final_response"] == "Chat reply"
+    assert [call[1] for call in requests] == ["stalled-stream", "healthy-stream", "default-model"]
+
+
+def test_override_retries_stream_options_rejection_on_same_target(make_agent, route_server, monkeypatch):
+    url, requests = route_server
+    monkeypatch.setenv("HERMES_STREAM_RETRIES", "0")
+    agent = make_agent()
+    agent._disable_streaming = False
+    override = target(url, "strict-stream", fallback_targets=[target(url, "unexpected-fallback")])
+    assert agent.run_conversation("Prompt", model_override=override)["final_response"] == "Chat reply"
+    assert [call[1] for call in requests] == ["strict-stream", "strict-stream"]
+
+
+@pytest.mark.parametrize("bedrock_default", [True, False])
+def test_bedrock_override_restores_default_region_and_guardrail(make_agent, monkeypatch, bedrock_default):
+    from agent import bedrock_adapter
+    from hermes_constants import get_hermes_home
+
+    east = "https://bedrock-runtime.us-east-1.amazonaws.com"
+    default_guardrail = {"guardrailIdentifier": "east-guardrail", "guardrailVersion": "1",
+                         "streamProcessingMode": "sync", "trace": "enabled"}
+    override_guardrail = {"guardrailIdentifier": "west-guardrail", "guardrailVersion": "2",
+                          "streamProcessingMode": "async", "trace": "disabled"}
+    calls = []
+    config = get_hermes_home() / "config.yaml"
+
+    def configure_bedrock(region, guardrail):
+        config.write_text(json.dumps({"bedrock": {"region": region, "guardrail": {
+            "guardrail_identifier": guardrail["guardrailIdentifier"],
+            "guardrail_version": guardrail["guardrailVersion"],
+            "stream_processing_mode": guardrail["streamProcessingMode"],
+            "trace": guardrail["trace"],
+        }}}))
+
+    def runtime_client(region):
+        def converse(**kwargs):
+            calls.append((region, kwargs["modelId"], kwargs.get("guardrailConfig")))
+            return {"output": {"message": {"role": "assistant", "content": [{"text": "Bedrock reply"}]}},
+                    "stopReason": "end_turn"}
+        return SimpleNamespace(converse=converse)
+
+    monkeypatch.setattr(bedrock_adapter, "_get_bedrock_runtime_client", runtime_client)
+    configure_bedrock("us-east-1", default_guardrail)
+    if bedrock_default:
+        agent = make_agent(provider="bedrock", api_mode="bedrock_converse", base_url=east,
+                           model="us.amazon.nova-lite-v1:0", api_key="aws-sdk")
+    else:
+        agent = make_agent()
+    calls.clear()  # Ignore probes during agent construction.
+    configure_bedrock("us-west-2", override_guardrail)
+    override = {"provider": "bedrock", "api_mode": "bedrock_converse", "model": "us.amazon.nova-pro-v1:0"}
+    assert agent.run_conversation("Prompt", model_override=override)["final_response"] == "Bedrock reply"
+    assert calls == [("us-west-2", "us.amazon.nova-pro-v1:0", override_guardrail)]
+    if bedrock_default:
+        assert agent.run_conversation("Next prompt")["final_response"] == "Bedrock reply"
+        assert calls[-1] == ("us-east-1", "us.amazon.nova-lite-v1:0", default_guardrail)
+    else:
+        assert not hasattr(agent, "_bedrock_region")
+        assert not hasattr(agent, "_bedrock_guardrail_config")
+
+
+def test_bedrock_stream_deadline_triggers_fallback_during_live_stream(make_agent, route_server, monkeypatch):
+    from agent import bedrock_adapter
+
+    release = threading.Event()
+    stream_closed = threading.Event()
+    deltas = []
+
+    def events():
+        # The stream makes progress before blocking. The stale watchdog has a much longer budget.
+        try:
+            yield {"contentBlockDelta": {"delta": {"text": "Bedrock partial"}}}
+            release.wait(2)
+            yield {"contentBlockDelta": {"delta": {"text": "Bedrock late delta"}}}
+            yield {"messageStop": {"stopReason": "end_turn"}}
+        finally:
+            stream_closed.set()
+
+    url, requests = route_server
+    monkeypatch.setattr(bedrock_adapter, "_get_bedrock_runtime_client", lambda region: SimpleNamespace(
+        converse_stream=lambda **kwargs: {"stream": events()},
+    ))
+    agent = make_agent()
+    agent._disable_streaming = False
+    agent.stream_delta_callback = deltas.append
+    override = {"provider": "bedrock", "api_mode": "bedrock_converse",
+                "model": "us.amazon.nova-pro-v1:0",
+                "max_latency_ms": 250, "fallback_targets": [target(url, "healthy-stream")]}
+    try:
+        result = agent.run_conversation("Prompt", model_override=override)
+    finally:
+        release.set()
+        assert stream_closed.wait(2)
+    assert result["final_response"] == "Chat reply"
+    assert [call[1] for call in requests] == ["healthy-stream"]
+    assert "Bedrock late delta" not in "".join(delta for delta in deltas if delta)

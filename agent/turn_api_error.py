@@ -16,7 +16,9 @@ import time
 from typing import Any, Dict, Optional
 
 from agent.error_classifier import RETRYABLE_CLIENT_REASONS, FailoverReason, classify_api_error
+from agent.turn_api_request import TurnModelError
 from agent.turn_overflow import recover_from_overflow
+from agent.turn_response_intake import _fire_post_api_request_hook
 from agent.turn_recovery import (
     _NONRETRYABLE_LABELS, abort_turn_on_interrupt, compute_error_backoff, interruptible_backoff_sleep,
     log_api_error_attempt,
@@ -53,7 +55,7 @@ def handle_api_error(
     api_messages: Any, api_kwargs: Any, system_message: Any, active_system_prompt: Any,
     conversation_history: Any, approx_tokens: Any, retry_count: Any, max_retries: Any,
     compression_attempts: Any, max_compression_attempts: Any, api_call_count: Any,
-    api_request_id: Any, api_start_time: Any, effective_task_id: Any, turn_id: Any,
+    api_request_id: Any, logical_request_id: Any, api_start_time: Any, effective_task_id: Any, turn_id: Any,
 ) -> ApiErrorVerdict:
     """Recover from ``api_error`` in the original order. Every fallback activation must leave
     the retry loop with ``restart_with_rebuilt_messages`` armed (``"break"``) so the pre-API
@@ -78,54 +80,62 @@ def handle_api_error(
         agent.thinking_callback("")
 
     route = getattr(agent, "_turn_model_route", None)
-    if route is not None:
-        from agent.turn_api_request import TurnModelError
-        from agent.turn_response_intake import _fire_post_api_request_hook
-        from agent.conversation_loop import _arm_fallback_restart
-
+    if route is not None and isinstance(api_error, TurnModelError):
         classified = None
-        if isinstance(api_error, TurnModelError):
-            kind, status = api_error.kind, api_error.status_code
-        else:
-            classified = classify_api_error(
-                api_error, provider=agent.provider, model=agent.model, approx_tokens=approx_tokens,
-                context_length=agent.context_compressor.context_length, num_messages=len(api_messages or ()),
-                base_url=agent.base_url, api_key=agent.api_key,
-            )
-            kind, status = classified.reason.value, classified.status_code
-        failure = TurnModelError(kind, status)
+        kind, status = api_error.kind, api_error.status_code
+    else:
+        compressor = getattr(agent, "context_compressor", None)
+        classified = classify_api_error(
+            api_error, provider=getattr(agent, "provider", "") or "",
+            model=getattr(agent, "model", "") or "", approx_tokens=approx_tokens,
+            context_length=getattr(compressor, "context_length", 200000), num_messages=len(api_messages or ()),
+            base_url=str(getattr(agent, "base_url", "") or ""), api_key=getattr(agent, "api_key", None),
+        )
+        kind, status = classified.reason.value, classified.status_code
+
+    api_mode = agent.api_mode
+    failure = TurnModelError(kind, status) if route is not None else None
+    recovered = shutting_down = False
+    status_code = status if route is not None else getattr(api_error, "status_code", None)
+    if route is None:
+        from tools.interpreter_shutdown import interpreter_shutting_down
+
+        recovered, active_system_prompt = recover_before_classification(
+            agent, api_error, messages=messages, api_messages=api_messages, api_kwargs=api_kwargs,
+            active_system_prompt=active_system_prompt,
+        )
+        shutting_down = not recovered and interpreter_shutting_down(api_error)
+
+    # Existing observers close failed generations on the error hook first.
+    if not recovered and not shutting_down:
         agent._invoke_api_request_error_hook(
             task_id=effective_task_id, turn_id=turn_id, api_request_id=api_request_id,
             api_call_count=api_call_count, api_start_time=api_start_time, api_kwargs=api_kwargs,
-            error_type=type(api_error).__name__, error_message=str(failure), status_code=status,
+            error_type=type(api_error).__name__, error_message=str(failure or api_error), status_code=status_code,
             retry_count=retry_count, max_retries=max_retries, reason=kind,
+            retryable=classified.retryable if route is None else None,
         )
-        _fire_post_api_request_hook(
-            agent, None, None, None, api_messages=api_messages, api_call_count=api_call_count,
-            api_duration=time.time() - api_start_time, api_start_time=api_start_time,
-            api_request_id=api_request_id, effective_task_id=effective_task_id, turn_id=turn_id,
-            error_kind=kind,
-        )
+    _fire_post_api_request_hook(
+        agent, None, None, None, api_messages=api_messages, api_call_count=api_call_count,
+        api_duration=time.time() - api_start_time, api_start_time=api_start_time,
+        api_request_id=api_request_id, logical_request_id=logical_request_id,
+        effective_task_id=effective_task_id, turn_id=turn_id, api_mode=api_mode, error_kind=kind,
+    )
+
+    if failure is not None:
+        from agent.conversation_loop import _arm_fallback_restart
+
         if classified is not None and not agent._interrupt_requested and route.advance(agent, classified):
             active_system_prompt = _arm_fallback_restart(agent, api_messages, active_system_prompt, _retry)
             return _verdict("break")
         raise failure from None
 
-    _recovered, active_system_prompt = recover_before_classification(
-        agent, api_error, messages=messages, api_messages=api_messages, api_kwargs=api_kwargs,
-        active_system_prompt=active_system_prompt,
-    )
-    if _recovered:
+    if recovered:
         return _verdict("continue")
-
-    status_code = getattr(api_error, "status_code", None)
-    error_context = agent._extract_api_error_context(api_error)
 
     # Process is exiting mid-flight: retries/rotation/fallbacks are futile and the
     # retry trace spams the shell. One log line.
-    from tools.interpreter_shutdown import interpreter_shutting_down
-
-    if interpreter_shutting_down(api_error):
+    if shutting_down:
         logger.warning(
             "%sInterpreter is shutting down — abandoning turn "
             "during API call #%d (%s)",
@@ -138,29 +148,13 @@ def handle_api_error(
             "failure_reason": "interpreter_shutdown", "failure_retryable": False,
         })
 
-    _compressor = getattr(agent, "context_compressor", None)
-    _ctx_len = getattr(_compressor, "context_length", 200000) if _compressor else 200000
-    classified = classify_api_error(
-        api_error, provider=getattr(agent, "provider", "") or "",
-        model=getattr(agent, "model", "") or "", approx_tokens=approx_tokens,
-        context_length=_ctx_len, num_messages=len(api_messages) if api_messages else 0,
-        base_url=str(getattr(agent, "base_url", "") or ""),
-        api_key=getattr(agent, "api_key", None),
-    )
     logger.debug(
         "Error classified: reason=%s status=%s retryable=%s compress=%s rotate=%s fallback=%s",
         classified.reason.value, classified.status_code,
         classified.retryable, classified.should_compress,
         classified.should_rotate_credential, classified.should_fallback,
     )
-    agent._invoke_api_request_error_hook(
-        task_id=effective_task_id, turn_id=turn_id, api_request_id=api_request_id,
-        api_call_count=api_call_count, api_start_time=api_start_time, api_kwargs=api_kwargs,
-        error_type=type(api_error).__name__, error_message=str(api_error), status_code=status_code,
-        retry_count=retry_count, max_retries=max_retries, retryable=classified.retryable,
-        reason=classified.reason.value,
-    )
-
+    error_context = agent._extract_api_error_context(api_error)
     _recovered, recovered_with_pool = recover_after_classification(
         agent, api_error, classified, _retry, status_code=status_code, error_context=error_context,
         messages=messages, api_messages=api_messages,

@@ -59,7 +59,7 @@ def _coerce_content_text(raw: Any) -> str:
 def _fire_post_api_request_hook(
     agent: Any, response: Any, assistant_message: Any, finish_reason: Any, *, api_messages: Any,
     api_call_count: Any, api_duration: Any, api_start_time: Any, api_request_id: Any,
-    effective_task_id: Any, turn_id: Any, error_kind=None,
+    logical_request_id: Any, effective_task_id: Any, turn_id: Any, api_mode: Any, error_kind=None,
 ) -> None:
     from agent.conversation_loop import _moa_reference_metrics_for_hook
 
@@ -76,12 +76,13 @@ def _fire_post_api_request_hook(
                 task_id=effective_task_id,
                 turn_id=turn_id,
                 api_request_id=api_request_id,
+                logical_request_id=logical_request_id,
                 session_id=agent.session_id or "",
                 platform=agent.platform or "",
                 model=getattr(agent, "_last_api_requested_model", None) or agent.model or None,
                 provider=agent.provider or None,
                 base_url=base_url,
-                api_mode=agent.api_mode,
+                api_mode=api_mode,
                 api_call_count=api_call_count,
                 api_duration=api_duration,
                 started_at=api_start_time,
@@ -126,7 +127,7 @@ def _relay_thinking(agent: Any, content: str) -> None:
 def normalize_model_response(
     agent: Any, *, response: Any, messages: Any, api_messages: Any, conversation_history: Any,
     api_call_count: Any, api_duration: Any, api_start_time: Any, api_request_id: Any,
-    effective_task_id: Any, turn_id: Any, active_system_prompt: Any = None,
+    logical_request_id: Any, effective_task_id: Any, turn_id: Any, active_system_prompt: Any = None,
 ) -> ResponseIntakeVerdict:
     """Normalize ``response`` into ``assistant_message`` (str content, never dict/list) and run
     the post-response hooks and continuation guards, in the original order."""
@@ -149,7 +150,8 @@ def normalize_model_response(
     _fire_post_api_request_hook(
         agent, response, assistant_message, finish_reason, api_messages=api_messages,
         api_call_count=api_call_count, api_duration=api_duration, api_start_time=api_start_time,
-        api_request_id=api_request_id, effective_task_id=effective_task_id, turn_id=turn_id,
+        api_request_id=api_request_id, logical_request_id=logical_request_id,
+        effective_task_id=effective_task_id, turn_id=turn_id, api_mode=agent.api_mode,
     )
 
     content = assistant_message.content

@@ -10,10 +10,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import logging
-import os
 from typing import Any
 
 from agent.message_sanitization import sanitize_outbound_kwargs, strip_images_for_rejecting_model
+from agent.secret_scope import UnscopedSecretError
 from utils import env_var_enabled
 
 logger = logging.getLogger("agent.conversation_loop")
@@ -43,7 +43,7 @@ def _set_extra_header(api_kwargs: Any, key: str, value: str) -> None:
 def _fire_pre_api_request_hook(
     agent: Any, api_kwargs: Any, api_messages: Any, _llm_middleware_trace: Any, *, messages: Any,
     original_user_message: Any, approx_tokens: Any, total_chars: Any, retry_count: Any,
-    api_call_count: Any, api_request_id: Any, api_start_time: Any, effective_task_id: Any,
+    api_call_count: Any, api_request_id: Any, logical_request_id: Any, api_start_time: Any, effective_task_id: Any,
     turn_id: Any,
 ) -> None:
     from agent.conversation_loop import _system_prompt_for_hooks
@@ -65,6 +65,7 @@ def _fire_pre_api_request_hook(
                 task_id=effective_task_id,
                 turn_id=turn_id,
                 api_request_id=api_request_id,
+                logical_request_id=logical_request_id,
                 session_id=agent.session_id or "",
                 user_message=original_user_message,
                 conversation_history=list(messages),
@@ -94,7 +95,7 @@ def build_api_request(
     agent: Any, *, api_messages: Any, _moa_prepared_request: Any, tools_for_api: Any,
     system_message: Any, messages: Any, original_user_message: Any, approx_tokens: Any,
     total_chars: Any, retry_count: Any, api_call_count: Any, api_request_id: Any,
-    api_start_time: Any, effective_task_id: Any, turn_id: Any,
+    logical_request_id: Any, api_start_time: Any, effective_task_id: Any, turn_id: Any,
 ) -> ApiRequestBuild:
     """Assemble the attempt's request in the original order (every mutation happens BEFORE
     middleware/hooks/debug dumps observe the payload)."""
@@ -172,7 +173,7 @@ def build_api_request(
         agent, api_kwargs, api_messages, _llm_middleware_trace, messages=messages,
         original_user_message=original_user_message, approx_tokens=approx_tokens,
         total_chars=total_chars, retry_count=retry_count, api_call_count=api_call_count,
-        api_request_id=api_request_id, api_start_time=api_start_time,
+        api_request_id=api_request_id, logical_request_id=logical_request_id, api_start_time=api_start_time,
         effective_task_id=effective_task_id, turn_id=turn_id,
     )
 
@@ -211,7 +212,7 @@ class TurnModelRoute:
     """Borrow the agent's request machinery for an ordered, turn-local route."""
 
     def __init__(self, agent, targets):
-        from agent.agent_runtime_helpers import _snapshot_switch_state
+        from agent.agent_runtime_helpers import _MISSING, _snapshot_switch_state
 
         self.targets = iter(targets)
         self.target = next(self.targets)
@@ -221,8 +222,9 @@ class TurnModelRoute:
             "reasoning_config", "request_overrides", "_use_prompt_caching", "_use_native_cache_layout",
             "_turn_qa_effort", "_turn_qa_model", "_reasoning_effort_rejected", "_reasoning_disable_rejected",
             "_stream_options_unsupported",
+            "_consecutive_stale_streams", "_bedrock_region", "_bedrock_guardrail_config",
         ):
-            self.defaults[name] = getattr(agent, name, None)
+            self.defaults[name] = getattr(agent, name, _MISSING)
         cc = agent.context_compressor
         self.compressor = {name: getattr(cc, name) for name in (
             "model", "context_length", "base_url", "api_key", "provider", "api_mode",
@@ -233,7 +235,7 @@ class TurnModelRoute:
         value = self.target.max_latency_ms
         return value / 1000 if value is not None else None
 
-    def activate(self, agent):
+    def activate(self, agent, *, key=None):
         from agent.agent_runtime_helpers import (
             _apply_switched_provider_request_overrides, _build_switched_client,
             _resolve_switch_destination,
@@ -244,7 +246,10 @@ class TurnModelRoute:
         from agent.turn_context import _publish_runtime_main
 
         try:
-            key = self.target.credential()
+            if key is None:
+                key = self.target.credential()
+                # Stale streams count against the active target, including after a fallback.
+                agent._consecutive_stale_streams = 0
             provider, url, mode, credential = self.target.resolve(self.defaults, key)
             model = self.target.model
             mode, url, caps = _resolve_switch_destination(agent, model, provider, url, mode, None, agent.provider, provider)
@@ -279,8 +284,14 @@ class TurnModelRoute:
             raise TurnModelError("route_configuration") from None
 
     def refresh_credential(self, agent):
-        if self.target.api_key_env and os.environ.get(self.target.api_key_env) != agent.api_key:
-            self.activate(agent)
+        if self.target.api_key_env is None:
+            return
+        try:
+            key = self.target.credential()
+        except (ValueError, UnscopedSecretError):
+            raise TurnModelError("route_configuration") from None
+        if key != agent.api_key:
+            self.activate(agent, key=key)
 
     def advance(self, agent, classified):
         from agent.error_classifier import FailoverReason as Reason

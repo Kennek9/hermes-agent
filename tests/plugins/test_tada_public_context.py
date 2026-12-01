@@ -211,6 +211,7 @@ async def test_status_api_keeps_exact_workspace_thread_and_host_loop(tmp_path, m
         {"channel_id": "D_B", "thread_ts": "123.45", "status": "Searching"},
         {"channel_id": "D_B", "thread_ts": "123.45", "status": ""},
     ]
-    assert (exact.agents_sessions_setStatus if modern else exact.assistant_threads_setStatus).await_count == 2
+    assert exact.assistant_threads_setStatus.await_count == 2
+    exact.agents_sessions_setStatus.assert_not_awaited()
     primary.assistant_threads_setStatus.assert_not_awaited()
     primary.agents_sessions_setStatus.assert_not_awaited()
