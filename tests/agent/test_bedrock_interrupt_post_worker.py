@@ -152,3 +152,34 @@ def test_bedrock_late_cache_point_rejection_does_not_reopen_stream(monkeypatch):
 
     assert len(calls) == 1
     assert not calls[0].is_alive()
+
+
+def test_bedrock_cache_point_retry_checks_deadline_before_poll_cancels(monkeypatch):
+    from agent import bedrock_adapter
+
+    now = 0.0
+    calls = []
+    rejection = RuntimeError("#/toolConfig/tools/1: extraneous key [cachePoint] is not permitted")
+
+    def converse_stream(**kwargs):
+        nonlocal now
+        calls.append(kwargs)
+        now = 1.0
+        raise rejection
+
+    client = SimpleNamespace(converse_stream=converse_stream)
+    monkeypatch.setattr(bedrock_adapter, "_get_bedrock_runtime_client", lambda region: client)
+    monkeypatch.setattr(bedrock_adapter, "_CACHE_POINT_REJECTIONS", {})
+    api_kwargs = {
+        "modelId": _FakeAgent.model,
+        "toolConfig": {"tools": [{"cachePoint": {"type": "default"}}]},
+    }
+    stream = cch._BedrockStream(_FakeAgent(), api_kwargs, None)
+    stream.deadline = 1.0
+    monkeypatch.setattr(cch, "time", SimpleNamespace(monotonic=lambda: now))
+
+    with pytest.raises(TimeoutError, match="latency budget") as caught:
+        stream._open_stream(api_kwargs)
+    assert caught.value.__cause__ is rejection
+    assert len(calls) == 1
+    assert not stream.cancelled.is_set()

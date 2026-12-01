@@ -1424,6 +1424,8 @@ def _run_api_retry_loop(agent, s: _LoopState) -> Optional[Dict[str, Any]]:
 
     Returns a turn result dict when a phase ends the turn, else None once the loop is left
     (success, a restart armed on ``s._retry``, interrupt, or retries exhausted)."""
+    reported_request_id = None
+
     def begin_attempt():
         s.api_attempt_count += 1
         # Keep the first attempt's ID stable for existing hook consumers.
@@ -1433,9 +1435,11 @@ def _run_api_retry_loop(agent, s: _LoopState) -> Optional[Dict[str, Any]]:
         )
         s.api_start_time = time.time()
 
-    def on_stream_options_rejected():
+    def on_stream_options_rejected(route_switched):
+        nonlocal reported_request_id
         from agent.error_classifier import FailoverReason
 
+        first_attempt = (s.api_request_id, s.api_start_time, agent._last_api_started_tick)
         agent._last_api_finished_tick = time.monotonic()
         _fire_post_api_request_hook(
             agent, None, None, None, api_messages=s.api_messages, api_call_count=s.api_call_count,
@@ -1444,6 +1448,14 @@ def _run_api_retry_loop(agent, s: _LoopState) -> Optional[Dict[str, Any]]:
             effective_task_id=s.effective_task_id, turn_id=s.turn_id, api_mode=agent.api_mode,
             error_kind=FailoverReason.format_error.value,
         )
+        reported_request_id = s.api_request_id
+        if route_switched():
+            return None
+
+        def restore_attempt():
+            # A hook or the worker's final route check can veto the unsent retry.
+            s.api_request_id, s.api_start_time, agent._last_api_started_tick = first_attempt
+
         begin_attempt()
         agent._last_api_finished_tick = None
         _fire_pre_api_request_hook(
@@ -1454,6 +1466,7 @@ def _run_api_retry_loop(agent, s: _LoopState) -> Optional[Dict[str, Any]]:
             api_start_time=s.api_start_time, effective_task_id=s.effective_task_id, turn_id=s.turn_id,
         )
         agent._last_api_started_tick = time.monotonic()
+        return restore_attempt
 
     while s.retry_count < s.max_retries:
         _ng = _run_phase(nous_rate_limit_guard, agent, s)
@@ -1476,7 +1489,8 @@ def _run_api_retry_loop(agent, s: _LoopState) -> Optional[Dict[str, Any]]:
             if _run_phase(handle_api_interrupt, agent, s).action == "break":
                 return None
         except Exception as api_error:
-            _ae = _run_phase(handle_api_error, agent, s, api_error=api_error)
+            _ae = _run_phase(handle_api_error, agent, s, api_error=api_error,
+                             post_already_emitted=s.api_request_id == reported_request_id)
             if _ae.action == "return":
                 return _ae.result
             if _ae.action == "break":

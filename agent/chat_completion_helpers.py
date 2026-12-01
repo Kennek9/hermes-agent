@@ -686,6 +686,7 @@ def _bedrock_reasoning_stale_floor(model_id: object) -> "float | None":
 
 def _bedrock_converse_call(
     api_kwargs: dict, *, stream: bool, on_stream_denied=None, cancelled: threading.Event | None = None,
+    deadline: float | None = None,
 ):
     """Pop the Hermes routing keys and call ``converse`` / ``converse_stream`` (boto3
     directly) with the shared recovery: a cachePoint rejection (Nova: toolConfig.tools,
@@ -708,6 +709,8 @@ def _bedrock_converse_call(
         if retry_kwargs is not None:
             if cancelled is not None and cancelled.is_set():
                 raise InterruptedError("Bedrock stream was cancelled") from exc
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("Model request exceeded its latency budget") from exc
             return finish(method(**retry_kwargs))
         if on_stream_denied is not None and is_streaming_access_denied_error(exc):
             return on_stream_denied(client, api_kwargs, exc)
@@ -1031,7 +1034,8 @@ class _RequestClientRegistry:
     — avoiding the FD-recycling race where a just-closed TLS FD was reassigned to
     ``kanban.db`` and the live SSL BIO wrote into the SQLite header. The abort
     happens under the lock: once released the worker may cache the client and the
-    NEXT call check it out. Stream handles are safe to close from any thread.
+    NEXT call check it out. A pending client is between workers, with no active
+    response. Stream handles are safe to close from any thread.
     """
 
     def __init__(self, agent):
@@ -1042,10 +1046,18 @@ class _RequestClientRegistry:
         self.diag = None  # per-attempt stream diagnostics (streaming path)
         self.lock = threading.Lock()
 
-    def set_client(self, client, *, kind: str = "openai"):
+    def set_client(self, client, *, kind: str = "openai", pending: bool = False):
         with self.lock:
-            self.client, self.kind, self.owner_tid = client, kind, threading.get_ident()
+            self.client, self.kind = client, kind
+            self.owner_tid = None if pending else threading.get_ident()
         return client
+
+    def claim_pending_client(self):
+        with self.lock:
+            if self.client is None or self.owner_tid is not None:
+                return None
+            self.owner_tid = threading.get_ident()
+            return self.client
 
     @staticmethod
     def _stream_close_callable(stream):
@@ -1068,13 +1080,15 @@ class _RequestClientRegistry:
         except Exception as exc:
             logger.debug("Streaming response handle close failed (%s): %s", reason, exc)
 
-    def close_once(self, reason: str) -> None:
+    def close_once(self, reason: str, *, pending_only: bool = False) -> None:
         with self.lock:
             request_client, request_kind, owner_tid = self.client, self.kind, self.owner_tid
+            # The caller owns a pending client until a worker claims it. An abort
+            # must leave it alone while there is no worker using its sockets.
+            if request_client is None or pending_only != (owner_tid is None):
+                return
             stranger_thread = (
                 request_kind != "stream"
-                and request_client is not None
-                and owner_tid is not None
                 and owner_tid != threading.get_ident()
             )
             if stranger_thread:
@@ -1084,8 +1098,6 @@ class _RequestClientRegistry:
                 return
             self.client = None
             self.owner_tid = None
-        if request_client is None:
-            return
         if request_kind == "stream":
             self._close_stream_handle(request_client, reason)
         elif request_kind == "anthropic_messages":
@@ -2537,7 +2549,7 @@ class _BedrockStream:
     def _open_stream(self, next_api_kwargs: dict[str, Any]):
         return _bedrock_converse_call(
             dict(next_api_kwargs), stream=True, on_stream_denied=self._fall_back_to_converse,
-            cancelled=self.cancelled,
+            cancelled=self.cancelled, deadline=self.deadline,
         )
 
     def _fall_back_to_converse(self, client, final_kwargs: dict, exc: Exception):
@@ -2792,10 +2804,9 @@ class _StreamingCall(StreamingWaitMonitor):
 
     def _route_switched_under_request(self) -> bool:
         """True once ``/model`` (``switch_model``) re-pointed the agent while this request was in
-        flight. The captured payload names the OLD model and is shaped for the OLD provider, but
-        every (re)open builds its client from the LIVE agent, so a retry would send a foreign model
-        slug to the new base_url (404 + a rate-limit hold, #112121). The turn loop rebuilds the
-        request for the current route on its own next attempt, so hand the error back to it.
+        flight. The captured payload names the old model and is shaped for the old provider.
+        The turn loop rebuilds the request for the current route on its own next attempt, so
+        hand the error back to it (#112121).
         """
         live = self._live_route()
         if live == self._request_route:
@@ -2972,16 +2983,30 @@ class _StreamingCall(StreamingWaitMonitor):
     def _open_chat_stream(self, stream_kwargs: dict[str, Any]):
         # Native Gemini rejects OpenAI's usage-streaming extension; so do strict endpoints that
         # already 4xx'd on it this session (``_stream_options_unsupported``, see #9705).
-        if not is_native_gemini_base_url(self.agent.base_url) and not getattr(self.agent, "_stream_options_unsupported", False):
+        rejection = self._stream_options_rejection
+        retrying_options = rejection is not None and not self._stream_options_retry_sent
+        if rejection is not None:
+            stream_kwargs.pop("stream_options", None)
+        elif not is_native_gemini_base_url(self.agent.base_url) and not getattr(self.agent, "_stream_options_unsupported", False):
             stream_kwargs["stream_options"] = {"include_usage": True}
-        request_client = self._attempt_request_client = self.clients.set_client(
-            self.agent._create_request_openai_client(reason="chat_completion_stream_request", api_kwargs=stream_kwargs))
+        client = self.clients.claim_pending_client()
+        if client is None:
+            if retrying_options:
+                raise rejection
+            client = self.clients.set_client(
+                self.agent._create_request_openai_client(reason="chat_completion_stream_request", api_kwargs=stream_kwargs))
+        self._attempt_request_client = client
         self.last_chunk_time["t"] = time.time()
         self.agent._touch_activity("waiting for provider response (streaming)")
         # #93650: as above — the streaming path carries the same bulk
         # messages/tools payload and pays the same client-side walk.
-        stream_kwargs = bypass_chat_sdk_request_transform(stream_kwargs, request_client)
-        return request_client.chat.completions.create(**stream_kwargs)
+        stream_kwargs = bypass_chat_sdk_request_transform(stream_kwargs, client)
+        create = client.chat.completions.create
+        if retrying_options:
+            if self._route_switched_under_request():
+                raise rejection
+            self._stream_options_retry_sent = True
+        return create(**stream_kwargs)
 
     def _chat_stream_created(self, raw_stream: Any) -> None:
         response = self._attempt_stream_response = getattr(raw_stream, "response", None)
@@ -3463,7 +3488,7 @@ class _StreamingCall(StreamingWaitMonitor):
                 diagnostic=True,
             )
 
-    def _handle_stream_error(self, e: Exception, attempt: int, max_retries: int) -> bool:
+    def _handle_stream_error(self, e: Exception, attempt: int, max_retries: int, *, is_override: bool) -> bool:
         """Classify a failed attempt: True = retry; False = stop with
         ``result["error"]`` set (unless our own interrupt force-closed the
         socket). Runs inside the ``except`` so ``logger.exception`` works."""
@@ -3472,17 +3497,28 @@ class _StreamingCall(StreamingWaitMonitor):
         if self._request_cancelled["value"]:
             logger.debug("Streaming worker caught %s after request cancellation — exiting without retry.", type(e).__name__)
             return False
-        if not self.deltas_were_sent["yes"] and not getattr(self.agent, "_stream_options_unsupported", False) and _rejects_stream_options(e):
+        if (self._request_route[3] != "anthropic_messages" and self._stream_options_rejection is None
+                and not self.deltas_were_sent["yes"]
+                and not getattr(self.agent, "_stream_options_unsupported", False) and _rejects_stream_options(e)):
             if self._route_switched_under_request():
                 self.result["error"] = e
                 return False
-            # Hand the compatibility retry back to the caller before another wire request.
-            self._stream_options_rejection = e
-            self._cancel_current_stream_attempt("stream_options_rejected_retry")
-            self.clients.close_once("stream_options_rejected_retry")
+            # The failed response has unwound. Hand off its client with the rejection,
+            # unless the monitor already cancelled this attempt and may be returning.
+            with self.stream_attempt_lock:
+                if (self._request_cancelled["value"]
+                        or self.stream_attempt_state["current"] in self.stream_attempt_state["cancelled"]):
+                    self.result["error"] = e
+                    return False
+                self.clients.set_client(self._attempt_request_client, pending=True)
+                self._stream_options_rejection = e
             return False
 
-        if getattr(self.agent, "_turn_model_route", None) is not None:
+        if e is self._stream_options_rejection and not self._stream_options_retry_sent:
+            self.result["error"] = e
+            return False
+
+        if is_override:
             # The ordered turn route owns classification, retries, and safe diagnostics.
             self.result["error"] = e
             return False
@@ -3557,7 +3593,7 @@ class _StreamingCall(StreamingWaitMonitor):
         return False
 
     def _call_wire(self, stream_attempt_id: int):
-        if self.agent.api_mode != "anthropic_messages":
+        if self.agent.api_mode != "anthropic_messages" or self._stream_options_rejection is not None:
             return self._call_chat_completions(stream_attempt_id)
         # Per-request client so the watchdog aborts its socket, not the shared one.
         request_client = self.clients.set_client(
@@ -3580,7 +3616,8 @@ class _StreamingCall(StreamingWaitMonitor):
                     return  # success
                 except Exception as e:
                     self._close_managed_stream()
-                    if not self._handle_stream_error(e, self._network_attempt, self._max_stream_retries):
+                    if not self._handle_stream_error(e, self._network_attempt, self._max_stream_retries,
+                                                     is_override=self._is_override):
                         return
                     if self._route_switched_under_request():
                         self.result["error"] = e
@@ -3798,25 +3835,42 @@ class _StreamingCall(StreamingWaitMonitor):
         """Run the request with watchdogs and retry an unsupported usage extension once."""
         self._resolve_stale_timeout()
         route = getattr(self.agent, "_turn_model_route", None)
+        self._is_override = bool(route)
         timeout = route.timeout if route is not None else None
         deadline = time.monotonic() + timeout if timeout is not None else None
         self._max_stream_retries = env_int("HERMES_STREAM_RETRIES", 2)
         self._network_attempt = -1
         self._stream_options_rejection = None
-        self._run_monitored(deadline)
-        if (rejection := self._stream_options_rejection) is not None:
-            if self._route_switched_under_request():
-                raise rejection
-            if self.on_stream_options_rejected is not None:
-                self.on_stream_options_rejected()
+        self._stream_options_retry_sent = False
+        if self._request_route[3] != "anthropic_messages":
+            client = self.agent._create_request_openai_client(
+                reason="chat_completion_stream_request", api_kwargs=self.api_kwargs,
+            )
+            self.clients.set_client(client, pending=True)
+        try:
+            self._run_monitored(deadline)
+            if (rejection := self._stream_options_rejection) is not None:
                 if self._route_switched_under_request():
                     raise rejection
-            logger.info("Endpoint rejected stream_options (HTTP %s); retrying without it for this session.",
-                        getattr(rejection, "status_code", None))
-            self.agent._stream_options_unsupported = True
-            # The compatibility retry shares the deadline and does not spend a network retry.
-            self._network_attempt -= 1
-            self._run_monitored(deadline)
+                restore_attempt = None
+                if self.on_stream_options_rejected is not None:
+                    restore_attempt = self.on_stream_options_rejected(self._route_switched_under_request)
+                try:
+                    if self._route_switched_under_request():
+                        raise rejection
+                    logger.info("Endpoint rejected stream_options (HTTP %s); retrying without it for this session.",
+                                getattr(rejection, "status_code", None))
+                    # The compatibility retry shares the deadline and does not spend a network retry.
+                    self._network_attempt -= 1
+                    self._run_monitored(deadline)
+                finally:
+                    if self._stream_options_retry_sent or self.result["response"] is not None:
+                        if self._live_route() == self._request_route:
+                            self.agent._stream_options_unsupported = True
+                    elif restore_attempt is not None:
+                        restore_attempt()
+        finally:
+            self.clients.close_once("stream_error_cleanup", pending_only=True)
         if self.result["error"] is not None:
             if self.deltas_were_sent["yes"] and getattr(self.agent, "_turn_model_route", None) is None:
                 return self._partial_stream_stub()

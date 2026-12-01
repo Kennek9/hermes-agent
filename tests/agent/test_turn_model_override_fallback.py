@@ -5,6 +5,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -346,8 +347,11 @@ def test_stream_options_retry_emits_failure_before_reopening_stream(make_agent, 
     monkeypatch.setattr(lifecycle, "invoke_hook", hook)
     agent = make_agent(**({} if scoped else {"model": "strict-stream"}))
     agent._disable_streaming = False
+    create_client = Mock(wraps=agent._create_request_openai_client)
+    monkeypatch.setattr(agent, "_create_request_openai_client", create_client)
     override = target(url, "strict-stream", fallback_targets=[target(url, "unexpected-fallback")]) if scoped else None
     assert agent.run_conversation("user-private-prompt", model_override=override)["final_response"] == "Chat reply"
+    create_client.assert_called_once()
     assert [call[1] for call in requests] == ["strict-stream", "strict-stream"]
     assert [request_count for request_count, _ in post] == [1, 2]
     failure, success = (payload for _, payload in post)
@@ -368,13 +372,15 @@ def test_stream_options_retry_aborts_after_route_switch(monkeypatch, switch_in_c
     agent = SimpleNamespace(
         model="old-model", provider="custom", base_url="https://old.example/v1",
         api_mode="chat_completions", _interrupt_requested=False, _stream_options_unsupported=False,
+        _create_request_openai_client=Mock(), _close_request_openai_client=Mock(),
     )
     error = ValueError("Unknown field stream_options")
     error.status_code = 400
     wire_models = []
     callbacks = []
 
-    def on_rejected():
+    def on_rejected(route_switched):
+        assert not route_switched()
         callbacks.append(True)
         if switch_in_callback:
             agent.model = "new-model"
@@ -403,6 +409,114 @@ def test_stream_options_retry_aborts_after_route_switch(monkeypatch, switch_in_c
     assert wire_models == ["old-model"]
     assert callbacks == ([True] if switch_in_callback else [])
     assert agent._stream_options_unsupported is False
+
+
+def test_stream_options_retry_aborts_at_worker_open_after_cached_model_switch(make_agent, monkeypatch):
+    from agent.chat_completion_helpers import _StreamingCall
+
+    agent = make_agent(model="strict-stream")
+    error = ValueError("Unknown field stream_options")
+    error.status_code = 400
+    old_create = Mock(side_effect=error)
+    new_create = Mock(side_effect=error)
+    old_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=old_create)))
+    new_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=new_create)))
+    client_factory_threads = []
+
+    def create_client(**kwargs):
+        client_factory_threads.append(threading.current_thread())
+        return old_client if agent.model == "strict-stream" else new_client
+
+    close_client = Mock()
+    monkeypatch.setattr(agent, "_create_request_openai_client", create_client)
+    monkeypatch.setattr(agent, "_close_request_openai_client", close_client)
+    open_stream = _StreamingCall._open_chat_stream
+    callback = Mock()
+
+    def open_after_switch(call, kwargs):
+        if callback.called:
+            agent.switch_model("new-model", "openrouter", api_key="new-key",
+                               base_url=agent.base_url, api_mode="chat_completions")
+        return open_stream(call, kwargs)
+
+    monkeypatch.setattr(_StreamingCall, "_open_chat_stream", open_after_switch)
+    call = _StreamingCall(agent, {"model": agent.model, "messages": []}, None,
+                          on_stream_options_rejected=callback)
+    with pytest.raises(ValueError) as caught:
+        call.run()
+    assert caught.value is error
+    assert agent.model == "new-model"
+    assert client_factory_threads == [threading.current_thread()]
+    old_create.assert_called_once()
+    new_create.assert_not_called()
+    close_client.assert_called_once_with(old_client, reason="stream_error_cleanup")
+    assert agent._stream_options_unsupported is False
+
+
+@pytest.mark.parametrize("switch_on", ["post_api_request", "pre_api_request"])
+def test_unsent_stream_options_retry_has_no_post_receipt(make_agent, route_server, monkeypatch, switch_on):
+    url, requests = route_server
+    agent = make_agent(model="strict-stream")
+    agent._disable_streaming = False
+    events = {"pre_api_request": [], "post_api_request": []}
+    monkeypatch.setattr(lifecycle, "has_hook", lambda name: name in events)
+
+    def hook(name, **payload):
+        events[name].append(payload["api_request_id"])
+        if name == switch_on and len(events[name]) == (1 if name == "post_api_request" else 2):
+            agent.switch_model("new-model", "openrouter", api_key="new-key",
+                               base_url=url + "/v1", api_mode="chat_completions")
+        return []
+
+    monkeypatch.setattr(lifecycle, "invoke_hook", hook)
+    result = agent.run_conversation("Prompt")
+    assert result["failed"]
+    assert agent.model == "new-model"
+    assert [request[1] for request in requests] == ["strict-stream"]
+    pre, post = events["pre_api_request"], events["post_api_request"]
+    assert len(pre) == (1 if switch_on == "post_api_request" else 2)
+    assert post == pre[:1]
+
+
+def test_late_stream_denial_after_override_restore_keeps_default_streaming(make_agent, route_server, monkeypatch):
+    from agent.chat_completion_helpers import _StreamingCall
+
+    url, requests = route_server
+    agent = make_agent()
+    agent._disable_streaming = False
+    release = threading.Event()
+    entered = threading.Event()
+    finished = threading.Event()
+    open_stream = _StreamingCall._open_chat_stream
+    run_worker = _StreamingCall._run_call
+
+    def open_or_deny(call, kwargs):
+        if kwargs["model"] == "late-denial":
+            entered.set()
+            assert release.wait(5)
+            raise RuntimeError("streaming not supported")
+        return open_stream(call, kwargs)
+
+    def track_worker(call, *args):
+        try:
+            run_worker(call, *args)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(_StreamingCall, "_open_chat_stream", open_or_deny)
+    monkeypatch.setattr(_StreamingCall, "_run_call", track_worker)
+    try:
+        with pytest.raises(TurnModelError, match="timeout"):
+            agent.run_conversation("Prompt", model_override=target(url, "late-denial", max_latency_ms=2_000))
+        assert entered.is_set()
+        assert agent.model == "default-model"
+    finally:
+        release.set()
+        assert finished.wait(5)
+
+    assert agent._disable_streaming is False
+    assert agent.run_conversation("Next prompt")["final_response"] == "Chat reply"
+    assert [request[1] for request in requests] == ["default-model"]
 
 
 @pytest.mark.parametrize("bedrock_default", [True, False])

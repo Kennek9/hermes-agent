@@ -56,6 +56,7 @@ def handle_api_error(
     conversation_history: Any, approx_tokens: Any, retry_count: Any, max_retries: Any,
     compression_attempts: Any, max_compression_attempts: Any, api_call_count: Any,
     api_request_id: Any, logical_request_id: Any, api_start_time: Any, effective_task_id: Any, turn_id: Any,
+    post_already_emitted: bool = False,
 ) -> ApiErrorVerdict:
     """Recover from ``api_error`` in the original order. Every fallback activation must leave
     the retry loop with ``restart_with_rebuilt_messages`` armed (``"break"``) so the pre-API
@@ -115,12 +116,13 @@ def handle_api_error(
             retry_count=retry_count, max_retries=max_retries, reason=kind,
             retryable=classified.retryable if route is None else None,
         )
-    _fire_post_api_request_hook(
-        agent, None, None, None, api_messages=api_messages, api_call_count=api_call_count,
-        api_duration=time.time() - api_start_time, api_start_time=api_start_time,
-        api_request_id=api_request_id, logical_request_id=logical_request_id,
-        effective_task_id=effective_task_id, turn_id=turn_id, api_mode=api_mode, error_kind=kind,
-    )
+    if not post_already_emitted:
+        _fire_post_api_request_hook(
+            agent, None, None, None, api_messages=api_messages, api_call_count=api_call_count,
+            api_duration=time.time() - api_start_time, api_start_time=api_start_time,
+            api_request_id=api_request_id, logical_request_id=logical_request_id,
+            effective_task_id=effective_task_id, turn_id=turn_id, api_mode=api_mode, error_kind=kind,
+        )
 
     if failure is not None:
         from agent.conversation_loop import _arm_fallback_restart
