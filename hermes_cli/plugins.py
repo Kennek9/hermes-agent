@@ -939,6 +939,16 @@ class PluginContext:
         return self._track("slack_shortcut_handler", callback_id,
                            lambda: self._manager._remove_identity(handlers, entry))
 
+    def register_slack_view_handler(self, callback_id: str, callback: Callable) -> PluginRegistration:
+        """Register a modal submission handler ``handler(ack, body, view, *, client)``."""
+        if not isinstance(callback_id, str) or not callback_id.strip() or not callable(callback):
+            raise self._refuse("an invalid Slack view handler")
+        entry = (callback_id, callback, self.manifest.name)
+        handlers = self._manager._slack_view_handlers
+        handlers.append(entry)
+        return self._track("slack_view_handler", callback_id,
+                           lambda: self._manager._remove_identity(handlers, entry))
+
     def register_slack_event_handler(self, event_type: str, callback: Callable) -> PluginRegistration:
         """Register an SDK observer with additive event/body/client keyword fields."""
         if not isinstance(event_type, str) or not event_type.strip() or not callable(callback):
@@ -1320,6 +1330,7 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         self._approval_transports: Dict[str, Any] = {}
         self._slack_action_handlers: List[tuple] = []
         self._slack_shortcut_handlers: List[tuple] = []
+        self._slack_view_handlers: List[tuple] = []
         self._slack_event_handlers: List[tuple] = []
         self._cron_job_runners: List[tuple] = []
         try:
@@ -1635,6 +1646,9 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
     def get_slack_action_handlers(self) -> List[tuple]:
         """``(action_id, callback, plugin_name)`` tuples for the Slack adapter to wire at connect."""
         return list(self._slack_action_handlers)
+
+    def get_slack_view_handlers(self) -> List[tuple]:
+        return list(self._slack_view_handlers)
 
     def get_slack_shortcut_handlers(self) -> List[tuple]:
         """Return this profile's active SDK shortcut registrations."""

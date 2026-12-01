@@ -14,6 +14,13 @@ _MAX_PREFIX = 32
 _MAX_RECEIPTS = 128
 
 
+def elapsed_ms(start, end):
+    """Convert two observations from the same clock, preserving unknown intervals."""
+    if start is None or end is None or end < start:
+        return None
+    return round((end - start) * 1000)
+
+
 def reading():
     return {
         "domain": _DOMAIN,

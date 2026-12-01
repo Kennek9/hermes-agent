@@ -2353,7 +2353,12 @@ def init_agent(
     requested_provider: str = None, capabilities: Optional[Dict[str, bool]] = None, cwd: Optional[str] = None,
     side_agent: bool = False, memory_manager=None,
     tool_result_metadata_callback: Optional[Callable[..., dict]] = None,
+    model_override: Optional[Dict[str, Any]] = None,
 ):
+    from providers.turn_model import parse_model_override
+
+    agent._default_turn_model_targets = parse_model_override(model_override) if model_override is not None else None
+    agent._turn_model_route = None
     _install_safe_stdio()
 
     _params = locals()

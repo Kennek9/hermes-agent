@@ -1718,6 +1718,8 @@ class TurnRunner:
                 kwargs["persist_user_display_kind"] = ctx.persist_user_display_kind
             if ctx.persist_user_display_metadata:
                 kwargs["persist_user_display_metadata"] = ctx.persist_user_display_metadata
+            if getattr(ctx, "model_override", None) is not None:
+                kwargs["model_override"] = ctx.model_override
             if ctx.moa_config is not None:
                 kwargs["moa_config"] = ctx.moa_config
             if persist_user_timestamp_override is not None:

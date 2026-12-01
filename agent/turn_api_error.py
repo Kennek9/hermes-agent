@@ -77,6 +77,40 @@ def handle_api_error(
     if agent.thinking_callback:
         agent.thinking_callback("")
 
+    route = getattr(agent, "_turn_model_route", None)
+    if route is not None:
+        from agent.turn_api_request import TurnModelError
+        from agent.turn_response_intake import _fire_post_api_request_hook
+        from agent.conversation_loop import _arm_fallback_restart
+
+        classified = None
+        if isinstance(api_error, TurnModelError):
+            kind, status = api_error.kind, api_error.status_code
+        else:
+            classified = classify_api_error(
+                api_error, provider=agent.provider, model=agent.model, approx_tokens=approx_tokens,
+                context_length=agent.context_compressor.context_length, num_messages=len(api_messages or ()),
+                base_url=agent.base_url, api_key=agent.api_key,
+            )
+            kind, status = classified.reason.value, classified.status_code
+        failure = TurnModelError(kind, status)
+        agent._invoke_api_request_error_hook(
+            task_id=effective_task_id, turn_id=turn_id, api_request_id=api_request_id,
+            api_call_count=api_call_count, api_start_time=api_start_time, api_kwargs=api_kwargs,
+            error_type=type(api_error).__name__, error_message=str(failure), status_code=status,
+            retry_count=retry_count, max_retries=max_retries, reason=kind,
+        )
+        _fire_post_api_request_hook(
+            agent, None, None, None, api_messages=api_messages, api_call_count=api_call_count,
+            api_duration=time.time() - api_start_time, api_start_time=api_start_time,
+            api_request_id=api_request_id, effective_task_id=effective_task_id, turn_id=turn_id,
+            error_kind=kind,
+        )
+        if classified is not None and not agent._interrupt_requested and route.advance(agent, classified):
+            active_system_prompt = _arm_fallback_restart(agent, api_messages, active_system_prompt, _retry)
+            return _verdict("break")
+        raise failure from None
+
     _recovered, active_system_prompt = recover_before_classification(
         agent, api_error, messages=messages, api_messages=api_messages, api_kwargs=api_kwargs,
         active_system_prompt=active_system_prompt,

@@ -86,3 +86,18 @@ class TurnFeedback:
                 ).chat_delete(channel=self.channel, ts=self.posted)
             except Exception:
                 logger.debug("Slack progress cleanup unavailable", exc_info=True)
+
+
+FEEDBACK_ACTION_ID = "hermes_turn_feedback"
+
+
+def feedback_block():
+    return {
+        "type": "context_actions",
+        "elements": [{
+            "type": "feedback_buttons",
+            "action_id": FEEDBACK_ACTION_ID,
+            "positive_button": {"text": {"type": "plain_text", "text": "👍"}, "value": "positive"},
+            "negative_button": {"text": {"type": "plain_text", "text": "👎"}, "value": "negative"},
+        }],
+    }

@@ -152,6 +152,10 @@ def check_api_response(
 
     # HTTP-200 refusals are deterministic: one fallback try, else return the refusal.
     if finish_reason == "content_filter":
+        if getattr(agent, "_turn_model_route", None) is not None:
+            from agent.turn_api_request import TurnModelError
+
+            raise TurnModelError("content_policy_blocked")
         _rv = handle_content_policy_refusal(
             agent, response, _retry, thinking_spinner=thinking_spinner, messages=messages,
             api_messages=api_messages, api_kwargs=api_kwargs,

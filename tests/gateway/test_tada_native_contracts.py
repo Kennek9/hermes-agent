@@ -413,14 +413,10 @@ async def test_sdk_maintenance_reaches_only_revocation_when_chat_actor_is_unauth
         lambda **_kw: {"workspaces": {"T_A": {"bot_user_id": "U_BOT"}}},
     )
     monkeypatch.setattr(authority.services, "bridge_runner", runner)
-    monkeypatch.setattr(
-        authority,
-        "_api",
-        AsyncMock(side_effect=AssertionError("Revocation must not wait for a Slack API probe")),
-    )
+    slack_api = AsyncMock(side_effect=AssertionError("Revocation must not wait for a Slack API probe"))
     authority.register(context(manager))
     adapter = SlackAdapter(PlatformConfig(enabled=False))
-    adapter._team_clients = {"T_A": object()}
+    adapter._team_clients = {"T_A": SimpleNamespace(api_call=slack_api)}
     chat_dispatch = AsyncMock(
         side_effect=AssertionError("maintenance must not become a chat")
     )
@@ -460,6 +456,7 @@ async def test_sdk_maintenance_reaches_only_revocation_when_chat_actor_is_unauth
         {"team_id": "T_A"},
     )
     assert len(calls) == 2
+    slack_api.assert_not_awaited()
     chat_dispatch.assert_not_awaited()
 
 

@@ -43,10 +43,13 @@ class ApiRequestHooksMixin:
 
         cu = normalize_usage(raw_usage, provider=self.provider, api_mode=self.api_mode)
         summary = asdict(cu)
-        raw = summary.pop("raw_usage", None) or {}
+        raw = summary.pop("raw_usage", None) or getattr(raw_usage, "__dict__", {})
+        raw = getattr(response, "_observed_usage", raw)
         # Preserve the distinction between a provider-reported zero and an absent counter.
         summary["observed_cache_read_tokens"] = None
         for field, paths in {
+            "input_tokens": (("prompt_tokens",), ("input_tokens",)),
+            "output_tokens": (("completion_tokens",), ("output_tokens",)),
             "cache_read_tokens": (("input_tokens_details", "cached_tokens"),
                                   ("prompt_tokens_details", "cached_tokens"), ("cache_read_input_tokens",),
                                   ("prompt_cache_hit_tokens",), ("cached_tokens",)),
@@ -61,13 +64,33 @@ class ApiRequestHooksMixin:
             for path in paths:
                 value = raw
                 for part in path:
-                    value = value.get(part) if isinstance(value, dict) else None
+                    value = value.get(part) if isinstance(value, dict) else getattr(value, part, None)
                 if type(value) is int and value >= 0:
                     summary["observed_" + field] = value
                     break
         summary["prompt_tokens"] = cu.prompt_tokens
         summary["total_tokens"] = cu.total_tokens
         return summary
+
+    def _api_request_telemetry(self, usage, error_kind):
+        from gateway.execution_clock import elapsed_ms
+
+        start = getattr(self, "_last_api_started_tick", None)
+        route = getattr(self, "_turn_model_route", None)
+        usage = usage or {}
+        fallback_from = route.fallback_from_model if route else getattr(self, "_turn_fallback_from_model", None)
+        return {
+            "ttft_ms": elapsed_ms(start, getattr(self, "_last_api_first_token_at", None)),
+            "total_ms": elapsed_ms(start, getattr(self, "_last_api_finished_tick", None)),
+            "input_tokens": usage.get("observed_input_tokens"),
+            "output_tokens": usage.get("observed_output_tokens"),
+            "cached_input_tokens": usage.get("observed_cache_read_tokens"),
+            "cache_write_input_tokens": usage.get("observed_cache_write_tokens"),
+            "reasoning_tokens": usage.get("observed_reasoning_tokens"),
+            "fallback_used": bool(fallback_from),
+            "fallback_from_model": fallback_from,
+            "error_kind": error_kind,
+        }
 
     @staticmethod
     def _hook_payload_max_chars() -> int:
@@ -163,16 +186,20 @@ class ApiRequestHooksMixin:
     def _api_response_payload_for_hook(
         self, response: Any, assistant_message: Any, *, finish_reason: Optional[str]
     ) -> Dict[str, Any]:
-        # Raw provider SDK tool_call objects are handed to the sanitizer on purpose; `_hook_jsonable` must
-        # keep normalising them (model_dump / __dict__ / dataclass) or subscribers get str() blobs.
-        tool_calls = getattr(assistant_message, "tool_calls", None) or []
+        tool_calls = [
+            {
+                "id": getattr(call, "id", None), "type": getattr(call, "type", None),
+                "function": {"name": getattr(getattr(call, "function", None), "name", None), "arguments": None},
+            }
+            for call in (getattr(assistant_message, "tool_calls", None) or [])
+        ]
         return self._sanitize_hook_payload(
             {
                 "model": getattr(response, "model", None),
                 "finish_reason": finish_reason,
                 "assistant_message": {
                     "role": getattr(assistant_message, "role", "assistant"),
-                    "content": getattr(assistant_message, "content", None),
+                    "content": None,
                     "tool_calls": tool_calls,
                 },
                 "usage": self._usage_summary_for_api_request_hook(response),

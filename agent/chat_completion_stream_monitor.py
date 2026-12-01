@@ -64,8 +64,21 @@ class StreamingWaitMonitor:
             wait_notice=wn.WaitNoticeState(),
         )
         _is_local_base = bool(self.agent.base_url) and is_local_endpoint(self.agent.base_url)
+        route = getattr(self.agent, "_turn_model_route", None)
+        timeout = route.timeout if route is not None else None
+        deadline = time.monotonic() + timeout if timeout is not None else None
         while not self._call_done.is_set():
-            self._call_done.wait(timeout=0.3)
+            remaining = deadline - time.monotonic() if deadline is not None else 0.3
+            if self._call_done.wait(timeout=max(0.0, min(0.3, remaining))):
+                return
+            if deadline is not None and time.monotonic() >= deadline:
+                self._kill_stale_stream(timeout)
+                self._latency_budget_expired = True
+                if self.worker is not None:
+                    from agent.chat_completion_helpers import _join_worker_for_relay_teardown
+
+                    _join_worker_for_relay_teardown(self.worker, label="Streaming")
+                return
             _hb_now = time.time()
             if _is_local_base and self._poll_local_load_notice(_hb_now):
                 continue

@@ -875,6 +875,11 @@ class _ResponseParts:
             finish_reason = "tool_calls"
         return SimpleNamespace(
             choices=[SimpleNamespace(index=0, message=msg, finish_reason=finish_reason)], usage=usage, model=model,
+            _observed_usage={
+                "input_tokens": usage_data.get("inputTokens"), "output_tokens": usage_data.get("outputTokens"),
+                "cache_read_input_tokens": usage_data.get("cacheReadInputTokens"),
+                "cache_creation_input_tokens": usage_data.get("cacheWriteInputTokens"),
+            },
         )
 
 

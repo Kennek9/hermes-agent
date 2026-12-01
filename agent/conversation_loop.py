@@ -8,6 +8,7 @@ retries, fallbacks, compression, post-turn hooks). Symbols that callers patch on
 from __future__ import annotations
 
 import inspect
+from contextlib import ExitStack
 import json
 import logging
 import re
@@ -275,9 +276,12 @@ def _moa_reference_metrics_for_hook(agent: Any) -> Any:
     if not callable(getter):
         return None
     try:
-        return getter()
+        references = getter()
+        if references is not None:
+            return [{**reference, "output": None} for reference in references]
     except Exception:
-        return None
+        pass
+    return None
 
 
 def _apply_active_turn_redirect(agent: Any, messages: List[Dict[str, Any]], text: str) -> None:
@@ -1459,6 +1463,8 @@ def _run_conversation_turn(
     persist_user_platform_id: Optional[str] = None,
     turn_author: Optional[Dict[str, Any]] = None,
     moa_config: Optional[dict[str, Any]] = None,
+    model_targets=None,
+    runtime_scope=None,
 ) -> Dict[str, Any]:
     """Run a complete conversation with tool calling until completion; returns the result dict.
 
@@ -1506,6 +1512,14 @@ def _run_conversation_turn(
         )
     except PreflightCompressionTimedOut as _preflight_timeout_exc:
         return _preflight_timeout_result(agent, _preflight_timeout_exc, conversation_history)
+
+    targets = model_targets or getattr(agent, "_hook_turn_model_targets", None) or getattr(agent, "_default_turn_model_targets", None)
+    if targets:
+        from agent.turn_api_request import TurnModelRoute
+
+        route = agent._turn_model_route = TurnModelRoute(agent, targets)
+        runtime_scope.callback(route.restore, agent)
+        route.activate(agent)
 
     # Per-turn agent state (the gateway caches agents across turns, so none of this may
     # leak into the next message): interim-commentary dedup spans the whole turn but not
@@ -1561,7 +1575,13 @@ def _run_conversation_turn(
 
         s.api_start_time, s.retry_count, s.max_retries = time.time(), 0, agent._api_max_retries
         s._retry, s.finish_reason, s.response, s.api_kwargs = TurnRetryState(), "stop", None, None
-        s.api_request_id = agent._current_api_request_id = f"{s.turn_id}:api:{s.api_call_count}"
+        request_id = f"{s.turn_id}:api:{s.api_call_count}"
+        route = getattr(agent, "_turn_model_route", None)
+        if route is not None:
+            s.max_retries = max(s.max_retries, 3)
+            if route.fallback_from_model is not None:
+                request_id += f":route:{s.restart_count}"
+        s.api_request_id = agent._current_api_request_id = request_id
 
         early_result = _run_api_retry_loop(agent, s)
         if early_result is not None:
@@ -1618,6 +1638,7 @@ def run_conversation(
     persist_user_platform_id: Optional[str] = None,
     moa_config: Optional[dict[str, Any]] = None,
     turn_author: Optional[Dict[str, Any]] = None,
+    model_override: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Run one turn (see ``_run_conversation_turn``) and export the current-turn boundary.
 
@@ -1631,7 +1652,12 @@ def run_conversation(
 
     # Images attached natively to this user turn stay visible to vision_analyze for the turn, so
     # it does not embed the same pixels a second time into the same request (#76411).
-    with native_turn_images(user_message):
+    model_targets = None
+    if model_override is not None:
+        from providers.turn_model import parse_model_override
+
+        model_targets = parse_model_override(model_override)
+    with native_turn_images(user_message), ExitStack() as runtime_scope:
         result = _run_conversation_turn(
             agent,
             user_message,
@@ -1645,7 +1671,7 @@ def run_conversation(
             persist_user_display_metadata=persist_user_display_metadata,
             persist_user_platform_id=persist_user_platform_id,
             moa_config=moa_config,
-            turn_author=turn_author,
+            turn_author=turn_author, model_targets=model_targets, runtime_scope=runtime_scope,
         )
     result = export_current_turn_boundary(agent, result, user_message)
     _close_durable_failed_turn(agent, result)

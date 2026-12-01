@@ -26,6 +26,7 @@ from agent.message_metadata import PERSISTENCE_ONLY_MESSAGE_FIELDS, append_messa
 from agent.model_metadata import estimate_messages_tokens_rough, estimate_request_tokens_rough
 from agent.image_token_cost import bind_image_token_cost
 from agent.usage_anchor import anchored_context_tokens, restore_usage_anchor
+from providers.turn_model import InvalidModelOverride, parse_model_override
 from agent.turn_author import parse_turn_author
 
 logger = logging.getLogger(__name__)
@@ -608,6 +609,8 @@ def _reset_per_turn_agent_state(agent: Any) -> None:
     agent._turn_qa_limit = None
     agent._turn_qa_effort = None
     agent._turn_qa_model = None
+    agent._hook_turn_model_targets = None
+    agent._turn_fallback_from_model = None
     agent._turn_qa_locale = None
     agent.iteration_budget = IterationBudget(agent.max_iterations)
     # Wall-clock run budget: stamped only when configured (one wrap-up notice per run).
@@ -782,6 +785,8 @@ def _collect_pre_llm_call_context(
             _spill_config_cached = None
         _ctx_parts: list[str] = []
         for r in _pre_results:
+            if isinstance(r, dict) and r.get("model_override") is not None and getattr(agent, "_hook_turn_model_targets", None) is None:
+                agent._hook_turn_model_targets = parse_model_override(r["model_override"])
             # Only structured host hook output can narrow a Slack turn. User/tool
             # message text is never parsed as policy. Keep cached agent defaults intact.
             if isinstance(r, dict) and getattr(agent, "platform", None) == "slack":
@@ -810,6 +815,8 @@ def _collect_pre_llm_call_context(
                     logger.warning("hook context spill failed: %s", _spill_exc)
             _ctx_parts.append(_piece)
         return "\n\n".join(_ctx_parts)
+    except InvalidModelOverride:
+        raise
     except Exception as exc:
         logger.warning("pre_llm_call hook failed: %s", exc)
     return ""

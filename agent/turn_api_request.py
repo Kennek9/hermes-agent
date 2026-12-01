@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import logging
+import os
 from typing import Any
 
 from agent.message_sanitization import sanitize_outbound_kwargs, strip_images_for_rejecting_model
@@ -101,9 +102,15 @@ def build_api_request(
         _moa_client_consumes_prepared_request, _redecorate_prompt_cache_for_provider,
     )
 
+    route = getattr(agent, "_turn_model_route", None)
     agent._reset_stream_delivery_tracking()
+    agent._last_api_first_token_at = None
+    agent._last_api_started_tick = agent._last_api_finished_tick = None
+    agent._last_api_requested_model = None
     # Per-attempt first-chunk timestamp so a stale value never leaks into post_api_request.
     agent._last_api_first_chunk_at = None
+    if route is not None:
+        route.refresh_credential(agent)
     # api_messages was built for the primary; a fallback (DeepSeek / Kimi / MiMo) may
     # require reasoning_content — re-apply the echo-back pad (idempotent) and re-render
     # the prompt-cache decoration for the current provider.
@@ -127,6 +134,9 @@ def build_api_request(
     # Messages were scrubbed above; this walk covers the rest of the payload (tool descriptions,
     # extra_body, kwargs strings) — see sanitize_outbound_kwargs for the #50959 rationale.
     sanitize_outbound_kwargs(agent, api_kwargs)
+    if route is not None and route.timeout is not None and agent.api_mode != "bedrock_converse":
+        timeout = api_kwargs.get("timeout")
+        api_kwargs["timeout"] = min(timeout, route.timeout) if isinstance(timeout, (int, float)) else route.timeout
     if agent.api_mode == "codex_responses":
         api_kwargs = agent._get_transport().preflight_kwargs(
             api_kwargs, allow_stream=False, is_github_responses=agent._is_copilot_url(),
@@ -157,6 +167,7 @@ def build_api_request(
         _original_api_kwargs = dict(api_kwargs)
         _llm_middleware_trace = []
 
+    agent._last_api_requested_model = api_kwargs.get("model")
     _fire_pre_api_request_hook(
         agent, api_kwargs, api_messages, _llm_middleware_trace, messages=messages,
         original_user_message=original_user_message, approx_tokens=approx_tokens,
@@ -185,3 +196,127 @@ def build_api_request(
         "fallthrough", api_messages, _moa_prepared_request, tools_for_api, api_kwargs,
         _original_api_kwargs, _llm_middleware_trace,
     )
+
+
+class TurnModelError(ValueError):
+    """A provider failure with a safe, structured reason and no response body."""
+
+    def __init__(self, kind, status_code=None):
+        self.kind = kind
+        self.status_code = status_code
+        super().__init__(f"Model override request failed ({kind})")
+
+
+class TurnModelRoute:
+    """Borrow the agent's request machinery for an ordered, turn-local route."""
+
+    def __init__(self, agent, targets):
+        from agent.agent_runtime_helpers import _snapshot_switch_state
+
+        self.targets = iter(targets)
+        self.target = next(self.targets)
+        self.fallback_from_model = None
+        self.defaults = _snapshot_switch_state(agent)
+        for name in (
+            "reasoning_config", "request_overrides", "_use_prompt_caching", "_use_native_cache_layout",
+            "_turn_qa_effort", "_turn_qa_model", "_reasoning_effort_rejected", "_reasoning_disable_rejected",
+            "_stream_options_unsupported",
+        ):
+            self.defaults[name] = getattr(agent, name, None)
+        cc = agent.context_compressor
+        self.compressor = {name: getattr(cc, name) for name in (
+            "model", "context_length", "base_url", "api_key", "provider", "api_mode",
+        )}
+
+    @property
+    def timeout(self):
+        value = self.target.max_latency_ms
+        return value / 1000 if value is not None else None
+
+    def activate(self, agent):
+        from agent.agent_runtime_helpers import (
+            _apply_switched_provider_request_overrides, _build_switched_client,
+            _resolve_switch_destination,
+        )
+        from agent.model_metadata import get_model_context_length
+        from hermes_constants import parse_reasoning_effort, resolve_reasoning_config
+        from hermes_cli.config import load_config
+        from agent.turn_context import _publish_runtime_main
+
+        try:
+            key = self.target.credential()
+            provider, url, mode, credential = self.target.resolve(self.defaults, key)
+            model = self.target.model
+            mode, url, caps = _resolve_switch_destination(agent, model, provider, url, mode, None, agent.provider, provider)
+            if mode == "codex_app_server" or not url:
+                raise ValueError("Unsupported per-request provider route")
+            self._retire_clients(agent)
+            agent.model, agent.provider, agent.requested_provider = model, provider, provider
+            agent.base_url, agent.api_mode, agent.api_key = url, mode, credential
+            agent.runtime_capabilities, agent._config_context_length = caps, None
+            agent._transport_cache.clear()
+            agent._credential_pool = agent._credential_pool_entry_id = None
+            agent._reasoning_echo_flag = agent._read_reasoning_echo_from_config()
+            agent._turn_qa_model = agent._turn_qa_effort = None
+            agent._reasoning_effort_rejected = agent._reasoning_disable_rejected = False
+            agent._stream_options_unsupported = False
+            agent.reasoning_config = (
+                parse_reasoning_effort(self.target.reasoning_effort)
+                if self.target.reasoning_effort is not None else resolve_reasoning_config(load_config(), model)
+            )
+            _build_switched_client(agent, provider, credential, url, mode, provider)
+            _apply_switched_provider_request_overrides(agent, provider)
+            agent._use_prompt_caching, agent._use_native_cache_layout = agent._anthropic_prompt_cache_policy(
+                provider=provider, base_url=url, api_mode=mode, model=model,
+            )
+            context_length = get_model_context_length(model, base_url=url, provider=provider)
+            agent.context_compressor.update_model(
+                model=model, context_length=context_length, base_url=url,
+                api_key=credential, provider=provider, api_mode=mode,
+            )
+            _publish_runtime_main(agent)
+        except Exception:
+            raise TurnModelError("route_configuration") from None
+
+    def refresh_credential(self, agent):
+        if self.target.api_key_env and os.environ.get(self.target.api_key_env) != agent.api_key:
+            self.activate(agent)
+
+    def advance(self, agent, classified):
+        from agent.error_classifier import FailoverReason as Reason
+
+        if classified.status_code == 400 or classified.reason not in {
+            Reason.rate_limit, Reason.upstream_rate_limit, Reason.overloaded,
+            Reason.server_error, Reason.timeout, Reason.upstream_blocked,
+        }:
+            return False
+        target = next(self.targets, None)
+        if target is None:
+            return False
+        self.fallback_from_model = self.fallback_from_model or agent.model
+        self.target = target
+        self.activate(agent)
+        return True
+
+    def _retire_clients(self, agent):
+        for name in ("client", "_anthropic_client"):
+            client = getattr(agent, name, None)
+            if client is not None and client is not self.defaults[name]:
+                agent._force_close_tcp_sockets(client)
+                setattr(agent, name, None)
+        agent._close_cached_request_openai_client(reason="turn_model_override")
+        agent._close_cached_request_anthropic_client(reason="turn_model_override")
+
+    def restore(self, agent):
+        from agent.agent_runtime_helpers import _MISSING, _restore_switch_snapshot
+        from agent.turn_context import _publish_runtime_main
+
+        self._retire_clients(agent)
+        for name, value in self.defaults.items():
+            if value is _MISSING:
+                vars(agent).pop(name, None)
+        _restore_switch_snapshot(agent, self.defaults)
+        agent._transport_cache.clear()
+        agent.context_compressor.update_model(**self.compressor)
+        agent._turn_model_route = None
+        _publish_runtime_main(agent)

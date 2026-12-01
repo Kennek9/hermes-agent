@@ -1209,6 +1209,9 @@ def _resolve_nonstream_watchdogs(agent, api_kwargs: dict) -> _NonStreamWatchdogs
     # default for unset AND unparseable values, so both count as implicit.
     idle_explicit = env_float("HERMES_CODEX_EVENT_STALE_TIMEOUT_SECONDS", -1.0) != -1.0
     idle_timeout = env_float("HERMES_CODEX_EVENT_STALE_TIMEOUT_SECONDS", idle_default)
+    route = getattr(agent, "_turn_model_route", None)
+    if route is not None and route.timeout is not None:
+        stale_timeout = min(stale_timeout, route.timeout)
     return _NonStreamWatchdogs(stale_timeout=stale_timeout, codex=codex, est_tokens=est_tokens,
         ttfb_enabled=ttfb_enabled, ttfb_timeout=ttfb_timeout, idle_enabled=codex and idle_timeout > 0,
         idle_timeout=idle_timeout,
@@ -2021,6 +2024,8 @@ def try_activate_fallback(agent, reason: "FailoverReason | None" = None, reset_a
     """Switch to the next fallback model/provider in the chain; False when exhausted. Swaps client,
     model slug and provider in place so the retry loop continues on the new backend; client
     construction goes through resolve_provider_client (no duplicated provider→key mappings)."""
+    if getattr(agent, "_turn_model_route", None) is not None:
+        return False
     from agent.fallback_cooldown import _arm_rate_limit_cooldown, switch_deferred_by_reset
     if switch_deferred_by_reset(agent, reason, reset_at):
         return False
@@ -2126,6 +2131,7 @@ def try_activate_fallback(agent, reason: "FailoverReason | None" = None, reset_a
             # provenance so the restore path only emits a recovery notice after a real fallback.
             agent._provider_fallback_active = True
             agent._provider_fallback_route = (str(fb_model), str(fb_provider))
+            agent._turn_fallback_from_model = getattr(agent, "_turn_fallback_from_model", None) or old_model
             _log_fallback_activated(agent, reason, old_model, old_provider, fb_model, fb_provider)
             # The stale-call streak measured the OLD provider; carrying it over would
             # short-circuit the fresh fallback before its first stream attempt.
@@ -2879,6 +2885,9 @@ class _StreamingCall(StreamingWaitMonitor):
         HERMES_STREAM_READ_TIMEOUT (120s); connect/pool cover the handshake, not
         inference: 30s, or capped at 60s when configured."""
         cfg = get_provider_request_timeout(self.agent.provider, self.agent.model)
+        route = getattr(self.agent, "_turn_model_route", None)
+        if route is not None and route.timeout is not None:
+            cfg = min(cfg, route.timeout) if cfg is not None else route.timeout
         base = cfg if cfg is not None else env_float("HERMES_API_TIMEOUT", 1800.0)
         if cfg is not None:
             return base, cfg, min(base, 60.0)
@@ -3419,6 +3428,10 @@ class _StreamingCall(StreamingWaitMonitor):
         ``result["error"]`` set (unless our own interrupt force-closed the
         socket). Runs inside the ``except`` so ``logger.exception`` works."""
         import httpx as _httpx
+        if getattr(self.agent, "_turn_model_route", None) is not None:
+            # The ordered turn route owns classification, retries, and safe diagnostics.
+            self.result["error"] = e
+            return False
         # Our own interrupt force-close: no retry/fallback/"reconnecting" (the
         # poll loop raises InterruptedError).
         if self._request_cancelled["value"]:
@@ -3724,6 +3737,7 @@ class _StreamingCall(StreamingWaitMonitor):
         # (edge proxies kill silent POSTs). Only the poll loop moves to a monitor
         # thread, which never issues a request, so the no-worker deadlock fix holds.
         self._call_done = threading.Event()
+        self._latency_budget_expired = False
         self._monitor_interrupted = {"yes": False}
         if should_use_direct_api_call(self.agent):
             self.worker = None
@@ -3742,8 +3756,10 @@ class _StreamingCall(StreamingWaitMonitor):
             raise InterruptedError("Agent interrupted during streaming API call")
         if self.agent._interrupt_requested:  # worker returned early before the monitor saw the flag
             raise InterruptedError("Agent interrupted during streaming API call (post-worker)")
+        if self._latency_budget_expired:
+            raise TimeoutError("Model request exceeded its latency budget")
         if self.result["error"] is not None:
-            if self.deltas_were_sent["yes"]:
+            if self.deltas_were_sent["yes"] and getattr(self.agent, "_turn_model_route", None) is None:
                 return self._partial_stream_stub()
             raise self.result["error"]
         if self.result["response"] is not None:

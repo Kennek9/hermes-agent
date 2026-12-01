@@ -11,6 +11,7 @@ import json
 import logging
 import re
 from typing import Any, Dict, Optional
+from urllib.parse import urlsplit
 
 from agent.provider_projection import splice_provider_projection
 from agent.trajectory import has_incomplete_scratchpad
@@ -58,13 +59,18 @@ def _coerce_content_text(raw: Any) -> str:
 def _fire_post_api_request_hook(
     agent: Any, response: Any, assistant_message: Any, finish_reason: Any, *, api_messages: Any,
     api_call_count: Any, api_duration: Any, api_start_time: Any, api_request_id: Any,
-    effective_task_id: Any, turn_id: Any,
+    effective_task_id: Any, turn_id: Any, error_kind=None,
 ) -> None:
     from agent.conversation_loop import _moa_reference_metrics_for_hook
 
     try:
         from hermes_cli.lifecycle import has_hook, invoke_hook as _invoke_hook
         if has_hook("post_api_request"):
+            usage = agent._usage_summary_for_api_request_hook(response)
+            base_url = agent.base_url
+            if base_url:
+                url = urlsplit(str(base_url))
+                base_url = url._replace(netloc=url.netloc.rsplit("@", 1)[-1], query="", fragment="").geturl()
             _invoke_hook(
                 "post_api_request",
                 task_id=effective_task_id,
@@ -72,9 +78,9 @@ def _fire_post_api_request_hook(
                 api_request_id=api_request_id,
                 session_id=agent.session_id or "",
                 platform=agent.platform or "",
-                model=agent.model,
-                provider=agent.provider,
-                base_url=agent.base_url,
+                model=getattr(agent, "_last_api_requested_model", None) or agent.model or None,
+                provider=agent.provider or None,
+                base_url=base_url,
                 api_mode=agent.api_mode,
                 api_call_count=api_call_count,
                 api_duration=api_duration,
@@ -84,16 +90,17 @@ def _fire_post_api_request_hook(
                 # TTFB = first_chunk_at - started_at.
                 first_chunk_at=getattr(agent, "_last_api_first_chunk_at", None),
                 finish_reason=finish_reason,
-                message_count=len(api_messages),
-                response_model=getattr(response, "model", None),
+                message_count=len(api_messages or ()),
+                response_model=getattr(response, "_reported_model", getattr(response, "model", None)) or None,
                 response=agent._api_response_payload_for_hook(
                     response, assistant_message, finish_reason=finish_reason
                 ),
-                usage=agent._usage_summary_for_api_request_hook(response),
-                assistant_message=assistant_message,
-                assistant_content_chars=len(assistant_message.content or ""),
+                usage=usage,
+                assistant_message=None,
+                assistant_content_chars=len(getattr(assistant_message, "content", None) or ""),
                 assistant_tool_call_count=len(getattr(assistant_message, "tool_calls", None) or []),
                 moa_references=_moa_reference_metrics_for_hook(agent),
+                **agent._api_request_telemetry(usage, error_kind),
             )
     except Exception:
         pass

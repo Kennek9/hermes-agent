@@ -20,6 +20,7 @@ import aiohttp
 from plugins.platforms.slack.message_sources import (
     message_files, nested_message_blocks, retained_attachments, speaker_projection,
 )
+from plugins.platforms.slack.turn_feedback import FEEDBACK_ACTION_ID, feedback_block
 
 try:
     from slack_bolt.async_app import AsyncApp
@@ -1687,6 +1688,7 @@ class SlackAdapter(BasePlatformAdapter):
         for _action_id in self._CONFIRM_CHOICES:
             self._app.action(_action_id)(self._handle_slash_confirm_action)
         self._app.action("hermes_feedback")(self._handle_feedback_action)
+        self._app.action(FEEDBACK_ACTION_ID)(self._dispatch_turn_feedback)
         # Clarify buttons (tools/clarify_gateway.py); indexed action IDs because
         # Block Kit requires unique IDs within an actions block.
         self._app.action(re.compile(r"^hermes_clarify_choice_\d+$"))(self._handle_clarify_action)
@@ -1715,7 +1717,7 @@ class SlackAdapter(BasePlatformAdapter):
         if self._plugin_actions_app is not self._app:
             self._plugin_actions_app, self._plugin_actions_wired = self._app, set()
         _plugin_handlers = [(a, cb, n) for a, cb, n in _plugin_handlers
-                            if (repr(a), n) not in self._plugin_actions_wired]
+                            if a != FEEDBACK_ACTION_ID and (repr(a), n) not in self._plugin_actions_wired]
         # Closure factory: slack_bolt passes ``None`` for unrecognised listener params, so loop
         # vars captured as default args (``_cb=_cb``) would be silently clobbered at dispatch.
         def _make_wrapper(cb, plugin_name):
@@ -1779,6 +1781,54 @@ class SlackAdapter(BasePlatformAdapter):
             if key not in self._plugin_shortcuts_wired:
                 self._app.shortcut(callback_id)(listener(callback_id, owner))
                 self._plugin_shortcuts_wired.add(key)
+
+        for callback_id, _, _ in manager.get_slack_view_handlers():
+            key = ("view_submission", callback_id)
+            if key not in self._plugin_shortcuts_wired:
+                self._app.view_submission(callback_id)(self._dispatch_plugin_view_submission)
+                self._plugin_shortcuts_wired.add(key)
+
+    def _verified_plugin_interaction_client(self, body):
+        team = self._event_team_id(body)
+        client = self._team_clients.get(team)
+        channel = (body.get("channel") or {}).get("id", "")
+        user = (body.get("user") or {}).get("id", "")
+        if not team or client is None or not self._is_interactive_user_authorized(
+            user, channel_id=channel, team_id=team,
+        ):
+            return None
+        return client
+
+    async def _dispatch_turn_feedback(self, ack, body, action):
+        from hermes_cli.plugins import get_plugin_manager
+
+        if action.get("value") in ("positive", "negative") and self._verified_plugin_interaction_client(body) is not None:
+            for action_id, callback, owner in reversed(get_plugin_manager().get_slack_action_handlers()):
+                if action_id == FEEDBACK_ACTION_ID:
+                    try:
+                        await self._invoke_plugin_action_callback(callback, ack, body, action)
+                        return
+                    except Exception:
+                        logger.warning("[Slack] Plugin turn feedback failed: %s", owner)
+                        break
+        await ack()
+
+    async def _dispatch_plugin_view_submission(self, ack, body, view):
+        from hermes_cli.plugins import get_plugin_manager
+
+        client = self._verified_plugin_interaction_client(body)
+        if client is not None:
+            for callback_id, callback, owner in reversed(get_plugin_manager().get_slack_view_handlers()):
+                if callback_id == view.get("callback_id"):
+                    try:
+                        result = callback(ack=ack, body=body, view=view, client=client)
+                        if inspect.isawaitable(result):
+                            await result
+                        return
+                    except Exception:
+                        logger.warning("[Slack] Plugin view submission failed: %s", owner)
+                        break
+        await ack()
 
     _plugin_shortcuts_app: Any = None
     _plugin_shortcuts_wired: set = frozenset()
@@ -2338,7 +2388,11 @@ class SlackAdapter(BasePlatformAdapter):
                 return await self._send_slash_reply(chat_id, slash_ctx, content, metadata)
             # An active native stream that this content finalizes IS the final
             # message: seal it instead of posting a duplicate.
-            stream_result = await self._try_finalize_stream(chat_id, content)
+            add_feedback = (metadata or {}).get("feedback_buttons") is True
+            stream_result = (
+                await self._try_finalize_stream(chat_id, content, feedback=True)
+                if add_feedback else await self._try_finalize_stream(chat_id, content)
+            )
             if stream_result is not None:
                 return stream_result
             formatted = self.format_message(content)
@@ -2358,7 +2412,9 @@ class SlackAdapter(BasePlatformAdapter):
                     result = await self.edit_message(chat_id, posted, content, finalize=True, metadata=metadata)
                     feedback.finalized = result.success
                     return result
-            last_result = await self._post_chunks(chat_id, team_id, content, formatted, thread_ts)
+            last_result = await self._post_chunks(
+                chat_id, team_id, content, formatted, thread_ts, **({"feedback": True} if add_feedback else {}),
+            )
             # Clear Slack Assistant status as soon as the final message is posted.
             if thread_ts:
                 await self.stop_typing(chat_id, metadata=metadata)
@@ -2386,8 +2442,13 @@ class SlackAdapter(BasePlatformAdapter):
                 success=False, error=str(e), retryable=_retryable,
                 retry_after=self._retry_after_from_exc(e) if _retryable else None)
 
+    def turn_feedback_enabled(self, metadata=None) -> bool:
+        """Opt in per delivery or via the Slack platform's ``extra.turn_feedback_buttons``."""
+        return (metadata or {}).get("feedback_buttons", self._extra_flag("turn_feedback_buttons")) is True
+
     async def _post_chunks(
-        self, chat_id: str, team_id: str, content: str, formatted: str, thread_ts: Optional[str]
+        self, chat_id: str, team_id: str, content: str, formatted: str, thread_ts: Optional[str],
+        *, feedback: bool = False,
     ) -> Any:
         """``chat.postMessage`` each ``MAX_MESSAGE_LENGTH`` chunk; returns the last response.
         Block Kit only for single-chunk messages (a >39k response is pathological for the 50-block /
@@ -2401,7 +2462,9 @@ class SlackAdapter(BasePlatformAdapter):
             kwargs = {
                 "channel": chat_id, "text": chunk,
                 "mrkdwn": True, **_slack_unfurl_kwargs(self.config.extra)}
-            if blocks and i == 0:
+            if feedback and i == len(chunks) - 1:
+                kwargs["blocks"] = self._append_turn_feedback_block(blocks, chunk)
+            elif blocks and i == 0:
                 kwargs["blocks"] = blocks
             if thread_ts:
                 kwargs["thread_ts"] = thread_ts
@@ -2411,6 +2474,15 @@ class SlackAdapter(BasePlatformAdapter):
             last_result = await self._call_with_block_fallback(
                 client_fn, "chat_postMessage", kwargs, "send")
         return last_result
+
+    @staticmethod
+    def _append_turn_feedback_block(blocks, text):
+        if not blocks:
+            blocks = [
+                {"type": "section", "text": {"type": "mrkdwn", "text": text[i:i + 3000]}}
+                for i in range(0, len(text), 3000)
+            ]
+        return [*blocks, feedback_block()] if len(blocks) < 50 else blocks
 
     @staticmethod
     def _retry_after_from_exc(e: BaseException) -> Optional[float]:
@@ -2516,6 +2588,8 @@ class SlackAdapter(BasePlatformAdapter):
             # would be wasteful and jittery. ``text`` is the fallback either way.
             if finalize:
                 blocks = self._maybe_blocks(content)
+                if (metadata or {}).get("feedback_buttons") is True:
+                    blocks = self._append_turn_feedback_block(blocks, formatted)
                 if blocks:
                     update_kwargs["blocks"] = blocks
             response = await self._call_with_block_fallback(
@@ -2686,7 +2760,9 @@ class SlackAdapter(BasePlatformAdapter):
                 "[Slack] chat.stopStream failed for %s/%s: %s", chat_id, stream.get("ts"), e)
             return False
 
-    async def _try_finalize_stream(self, chat_id: str, content: str) -> Optional[SendResult]:
+    async def _try_finalize_stream(
+        self, chat_id: str, content: str, *, feedback: bool = False,
+    ) -> Optional[SendResult]:
         """Seal the active native stream if ``content`` is its final text: SendResult when the
         stream IS the final message; None when unrelated (interim commentary), leaving it open."""
         stream = self._active_streams.get(chat_id)
@@ -2700,7 +2776,9 @@ class SlackAdapter(BasePlatformAdapter):
             return None
         self._active_streams.pop(chat_id, None)
         ts = stream["ts"]
-        ok = await self._seal_stream(chat_id, stream, final_text=text)
+        ok = await self._seal_stream(
+            chat_id, stream, final_text=text, **({"blocks": [feedback_block()]} if feedback else {}),
+        )
         if not ok:
             # Stop failed — post normally; the dangling stream times out on Slack's side.
             return None
@@ -2708,6 +2786,8 @@ class SlackAdapter(BasePlatformAdapter):
         # chat_update on the sealed message (mirrors edit_message finalize).
         blocks = self._maybe_blocks(text)
         if blocks:
+            if feedback:
+                blocks = self._append_turn_feedback_block(blocks, text)
             try:
                 await self._get_client(chat_id).chat_update(
                     channel=chat_id, ts=ts, text=self.format_message(text), blocks=blocks)

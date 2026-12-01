@@ -4283,6 +4283,9 @@ class BasePlatformAdapter(ABC):
         if getattr(event, "_slack_feedback", None) is not None:
             metadata = {**(metadata or {}), "final_for_message_id": event.message_id,
                         "slack_team_id": event.source.scope_id}
+        feedback_enabled = getattr(type(delivery_adapter), "turn_feedback_enabled", None)
+        if feedback_enabled and feedback_enabled(delivery_adapter, metadata):
+            metadata = {**(metadata or {}), "feedback_buttons": True}
         result = await delivery_adapter._send_with_retry(
             chat_id=event.source.chat_id, content=text_content, reply_to=reply_to, metadata=metadata)
         from gateway.execution_clock import text_receipt

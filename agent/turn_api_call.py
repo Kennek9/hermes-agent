@@ -82,6 +82,8 @@ def perform_api_call(
 
     def _stop_spinner():
         nonlocal thinking_spinner
+        if getattr(agent, "_last_api_first_token_at", None) is None:
+            agent._last_api_first_token_at = time.monotonic()
         thinking_spinner = stop_thinking_spinner(agent, thinking_spinner)
 
     _use_streaming = _should_stream(agent)
@@ -129,6 +131,7 @@ def perform_api_call(
     with _bracket:
         if _model_request_active is not None:
             _model_request_active.set()
+    agent._last_api_started_tick = time.monotonic()
     try:
         response = run_llm_execution_middleware(
             api_kwargs, _perform_api_call, original_request=_original_api_kwargs,
@@ -138,6 +141,7 @@ def perform_api_call(
             api_call_count=api_call_count, middleware_trace=list(_llm_middleware_trace),
         )
     finally:
+        agent._last_api_finished_tick = time.monotonic()
         with _bracket:
             if _model_request_active is not None:
                 _model_request_active.clear()
@@ -234,7 +238,7 @@ def nous_rate_limit_guard(
             compression_attempts=compression_attempts, result=result,
         )
 
-    if agent.provider == "nous":
+    if agent.provider == "nous" and getattr(agent, "_turn_model_route", None) is None:
         # A gateway ``x-nous-model-switch`` recorded on the previous response moves this session
         # (and the config default, when it still names the free tier's model) before the next call.
         try:
