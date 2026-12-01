@@ -95,7 +95,7 @@ def check_api_response(
     finish_reason: Any, retry_count: Any, max_retries: Any, compression_attempts: Any,
     max_compression_attempts: Any, length_continue_retries: Any, truncated_response_parts: Any,
     truncated_tool_call_retries: Any, current_turn_user_idx: Any, api_call_count: Any,
-    api_request_id: Any, api_start_time: Any, effective_task_id: Any, turn_id: Any,
+    api_request_id: Any, logical_request_id: Any, api_start_time: Any, effective_task_id: Any, turn_id: Any,
     _preflight_compression_blocked: Any, _last_preflight_pressure: Any,
 ) -> ResponseCheckVerdict:
     """Verify ``response`` in the original order. The retry buffer is NOT cleared on success
@@ -161,7 +161,8 @@ def check_api_response(
             api_messages=api_messages, api_kwargs=api_kwargs,
             active_system_prompt=active_system_prompt, conversation_history=conversation_history,
             api_call_count=api_call_count, effective_task_id=effective_task_id, turn_id=turn_id,
-            api_request_id=api_request_id, api_start_time=api_start_time, retry_count=retry_count,
+            api_request_id=api_request_id, logical_request_id=logical_request_id,
+            api_start_time=api_start_time, api_duration=api_duration, retry_count=retry_count,
             max_retries=max_retries,
         )
         thinking_spinner = None
@@ -215,7 +216,7 @@ def check_api_response(
             pass
     from agent import relay_llm
 
-    relay_llm.complete_logical_call(api_request_id, outcome="success")
+    relay_llm.complete_logical_call(logical_request_id, outcome="success")
     agent._touch_activity(f"API call #{api_call_count} completed")
     return _verdict("break")
 

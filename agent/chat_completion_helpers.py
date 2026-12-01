@@ -2503,6 +2503,8 @@ class _BedrockStream:
         self.started_at = time.time()
         self.last_event = self.started_at
         self.deadline = None
+        self.cancelled = threading.Event()
+        self.streaming_denial = None
         # Read (not popped): the worker's own pop inside _open_stream must
         # still resolve the same region.
         self.region = api_kwargs.get("__bedrock_region__", "us-east-1")
@@ -2522,6 +2524,8 @@ class _BedrockStream:
     def _after_first(self, fire):
         """Wrap a delta callback so the first delivered event also fires ``on_first_delta``."""
         def _on(value):
+            if self.cancelled.is_set():
+                return
             self._fire_first()
             fire(value)
         return _on
@@ -2533,13 +2537,21 @@ class _BedrockStream:
         # InvokeModel-only IAM policies cannot stream; fall back inside the same Relay
         # attempt (one lifecycle boundary).
         from agent.bedrock_adapter import normalize_converse_response
+
+        if self.cancelled.is_set() or self.agent._interrupt_requested:
+            raise InterruptedError("Bedrock stream was cancelled") from exc
+        self._check_deadline()
+        self.streaming_denial = type(exc).__name__
+        return normalize_converse_response(client.converse(**final_kwargs))
+
+    def _disable_streaming_after_denial(self):
+        # The polling thread owns this session flag. An abandoned worker only updates its result.
         self.agent._disable_streaming = True
         self.agent._safe_print("\n⚠  AWS IAM denied bedrock:InvokeModelWithResponseStream — "
             "falling back to non-streaming InvokeModel.\n"
             "   Grant that action to restore streaming output.\n", diagnostic=True)
         logger.info("bedrock: converse_stream denied by IAM (%s) — "
-            "using non-streaming converse() for this session.", type(exc).__name__)
-        return normalize_converse_response(client.converse(**final_kwargs))
+            "using non-streaming converse() for this session.", self.streaming_denial)
 
     def _worker(self):
         agent = self.agent
@@ -2551,11 +2563,11 @@ class _BedrockStream:
             writer_token = {"value": None}
 
             def _stream_created(_stream: Any) -> None:
-                if self.deadline is None or time.monotonic() < self.deadline:
+                if not self.cancelled.is_set() and (self.deadline is None or time.monotonic() < self.deadline):
                     writer_token["value"] = claim_stream_writer(agent)
 
             def _accept_event(_event: Any) -> bool:
-                if self.deadline is not None and time.monotonic() >= self.deadline:
+                if self.cancelled.is_set() or (self.deadline is not None and time.monotonic() >= self.deadline):
                     return False
                 token = writer_token["value"]
                 return token is None or stream_writer_is_current(agent, token)
@@ -2593,6 +2605,7 @@ class _BedrockStream:
     def _raise_if_interrupted(self, message: str, worker=None) -> None:
         if not self.agent._interrupt_requested:
             return
+        self.cancelled.set()
         _record_interrupted_provider_wait(
             self.agent, time.time() - self.started_at, response_started=self.response_started)
         if worker is not None:
@@ -2603,6 +2616,7 @@ class _BedrockStream:
     def _on_stale(self, stale_elapsed: float) -> None:
         """No event past the stale timeout = wedged stream (the worker would
         block in the event loop forever)."""
+        self.cancelled.set()
         agent = self.agent
         logger.warning("Bedrock stream stale for %.0fs (threshold %.0fs) — no events "
             "received. region=%s model=%s. Aborting call.", stale_elapsed, self.stale_timeout, self.region,
@@ -2622,9 +2636,14 @@ class _BedrockStream:
         # Raises RuntimeError past HERMES_STREAM_STALE_GIVEUP; otherwise end
         # THIS call with a TimeoutError and let the streak carry forward.
         _check_stale_giveup(agent)
-        self.result["error"] = TimeoutError(
+        raise TimeoutError(
             f"Bedrock stream produced no events for {int(stale_elapsed)}s (threshold {int(self.stale_timeout)}s) "
             f"— aborting stalled stream so the retry/fallback path can recover.")
+
+    def _check_deadline(self) -> None:
+        if self.deadline is not None and time.monotonic() >= self.deadline:
+            self.cancelled.set()
+            raise TimeoutError("Model request exceeded its latency budget")
 
     def _poll(self):
         route = getattr(self.agent, "_turn_model_route", None)
@@ -2636,15 +2655,16 @@ class _BedrockStream:
             remaining = self.deadline - time.monotonic() if self.deadline is not None else 0.3
             t.join(timeout=max(0.0, min(0.3, remaining)))
             self._raise_if_interrupted("Agent interrupted during Bedrock API call", worker=t)
-            if self.deadline is not None and time.monotonic() >= self.deadline:
-                raise TimeoutError("Model request exceeded its latency budget")
+            self._check_deadline()
             stale_elapsed = time.time() - self.last_event
             if stale_elapsed > self.stale_timeout:
                 self._on_stale(stale_elapsed)
-                break
         # The Bedrock callback returns a PARTIAL response on interrupt without raising
         # (on_interrupt_check), so the in-loop raise may never fire. Re-check (#59999 area).
         self._raise_if_interrupted("Agent interrupted during Bedrock API call (post-worker)")
+        self._check_deadline()
+        if self.streaming_denial is not None:
+            self._disable_streaming_after_denial()
         if self.result["error"] is not None:
             raise self.result["error"]
         # Success clears the cross-turn breaker (#58962).
@@ -2728,10 +2748,11 @@ class _StreamingCall(StreamingWaitMonitor):
     State shared between the request worker and the poll-loop monitor (heartbeat,
     stale kill, interrupt abort) lives on the instance, mutated from both threads."""
 
-    def __init__(self, agent, api_kwargs: dict, on_first_delta):
+    def __init__(self, agent, api_kwargs: dict, on_first_delta, *, on_stream_options_rejected=None):
         self.agent = agent
         self.api_kwargs = api_kwargs
         self.on_first_delta = on_first_delta
+        self.on_stream_options_rejected = on_stream_options_rejected
         self.worker = None  # request thread; None in inline mode
         self.result = {"response": None, "error": None, "partial_tool_names": []}
         self.clients = _RequestClientRegistry(agent)
@@ -3443,14 +3464,16 @@ class _StreamingCall(StreamingWaitMonitor):
             logger.debug("Streaming worker caught %s after request cancellation — exiting without retry.", type(e).__name__)
             return False
         if not self.deltas_were_sent["yes"] and not getattr(self.agent, "_stream_options_unsupported", False) and _rejects_stream_options(e):
-            # Nothing streamed yet: drop the usage extension for this session and re-open.
-            self.agent._stream_options_unsupported = True
-            self._compat_retries = 1
+            if self._route_switched_under_request():
+                self.result["error"] = e
+                return False
+            # Hand the compatibility retry back to the caller before another wire request.
+            self._stream_options_rejected = True
             logger.info("Endpoint rejected stream_options (HTTP %s); retrying without it for this session.",
                         getattr(e, "status_code", None))
             self._cancel_current_stream_attempt("stream_options_rejected_retry")
             self.clients.close_once("stream_options_rejected_retry")
-            return True
+            return False
 
         if getattr(self.agent, "_turn_model_route", None) is not None:
             # The ordered turn route owns classification, retries, and safe diagnostics.
@@ -3535,15 +3558,9 @@ class _StreamingCall(StreamingWaitMonitor):
         return self._call_anthropic(request_client)
 
     def _call(self):
-        _max_stream_retries = env_int("HERMES_STREAM_RETRIES", 2)
-        # The one stream_options compatibility retry (#9705) is not a network retry and must not
-        # consume the transient budget: on the last attempt (or HERMES_STREAM_RETRIES=0) the
-        # handler returned True and the loop ended with neither a response nor an error set.
-        self._compat_retries = 0
-        _stream_attempt = -1
         try:
-            while _stream_attempt < _max_stream_retries + self._compat_retries:
-                _stream_attempt += 1
+            while self._network_attempt < self._max_stream_retries:
+                self._network_attempt += 1
                 stream_attempt_id = self._start_stream_attempt()
                 # Otherwise /stop closes the connection and the retry opens a
                 # FRESH one, blocking up to a full read timeout per attempt.
@@ -3556,7 +3573,7 @@ class _StreamingCall(StreamingWaitMonitor):
                     return  # success
                 except Exception as e:
                     self._close_managed_stream()
-                    if not self._handle_stream_error(e, _stream_attempt, _max_stream_retries):
+                    if not self._handle_stream_error(e, self._network_attempt, self._max_stream_retries):
                         return
                     if self._route_switched_under_request():
                         self.result["error"] = e
@@ -3739,10 +3756,9 @@ class _StreamingCall(StreamingWaitMonitor):
             _stub._content_filter_terminated = True
         return _stub
 
-    def run(self):
-        """Resolve the stale timeout, run the request (worker thread or inline),
-        drive the heartbeat/stale/interrupt monitor, then translate the outcome."""
-        self._resolve_stale_timeout()
+    def _run_monitored(self, deadline):
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("Model request exceeded its latency budget")
         # Delegated children and cron turns run the request INLINE (a worker inside
         # their nested pools wedges before the socket opens) but must still STREAM
         # (edge proxies kill silent POSTs). Only the poll loop moves to a monitor
@@ -3753,7 +3769,8 @@ class _StreamingCall(StreamingWaitMonitor):
         if should_use_direct_api_call(self.agent):
             self.worker = None
             monitor = threading.Thread(
-                target=_context_thread_target(self._monitor_loop), name="stream-inline-monitor", daemon=True)
+                target=_context_thread_target(lambda: self._monitor_loop(deadline)),
+                name="stream-inline-monitor", daemon=True)
             monitor.start()
             try:
                 self._run_call()
@@ -3762,13 +3779,32 @@ class _StreamingCall(StreamingWaitMonitor):
         else:
             self.worker = threading.Thread(target=_context_thread_target(self._run_call), daemon=True)
             self.worker.start()
-            self._monitor_loop()
+            self._monitor_loop(deadline)
         if self._monitor_interrupted["yes"]:
             raise InterruptedError("Agent interrupted during streaming API call")
         if self.agent._interrupt_requested:  # worker returned early before the monitor saw the flag
             raise InterruptedError("Agent interrupted during streaming API call (post-worker)")
         if self._latency_budget_expired:
             raise TimeoutError("Model request exceeded its latency budget")
+
+    def run(self):
+        """Run the request with watchdogs and retry an unsupported usage extension once."""
+        self._resolve_stale_timeout()
+        route = getattr(self.agent, "_turn_model_route", None)
+        timeout = route.timeout if route is not None else None
+        deadline = time.monotonic() + timeout if timeout is not None else None
+        self._max_stream_retries = env_int("HERMES_STREAM_RETRIES", 2)
+        self._network_attempt = -1
+        self._stream_options_rejected = False
+        self._run_monitored(deadline)
+        if self._stream_options_rejected:
+            self.agent._stream_options_unsupported = True
+            if self.on_stream_options_rejected is not None:
+                self.on_stream_options_rejected()
+            # The compatibility retry shares the deadline and does not spend a network retry.
+            self._network_attempt -= 1
+            self._stream_options_rejected = False
+            self._run_monitored(deadline)
         if self.result["error"] is not None:
             if self.deltas_were_sent["yes"] and getattr(self.agent, "_turn_model_route", None) is None:
                 return self._partial_stream_stub()
@@ -3781,7 +3817,7 @@ class _StreamingCall(StreamingWaitMonitor):
         return self.result["response"]
 
 
-def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=None):
+def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=None, on_stream_options_rejected=None):
     """Streaming variant of _interruptible_api_call: fires the delta callbacks per
     text token (tool-call turns suppress them) and returns a SimpleNamespace in
     the non-streaming response shape. codex_responses delegates to the already-
@@ -3794,7 +3830,8 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
         return _BedrockStream(agent, api_kwargs, on_first_delta).run()
     # Cross-turn stale-stream circuit breaker (see ``_stale_streak()``).
     _check_stale_giveup(agent)
-    return _StreamingCall(agent, api_kwargs, on_first_delta).run()
+    return _StreamingCall(agent, api_kwargs, on_first_delta,
+                          on_stream_options_rejected=on_stream_options_rejected).run()
 
 
 __all__ = ["interruptible_api_call", "build_api_kwargs", "build_assistant_message", "try_activate_fallback",

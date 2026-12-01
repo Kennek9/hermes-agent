@@ -40,7 +40,7 @@ def test_post_api_request_preserves_reported_zero_and_omits_content(monkeypatch,
         choices=[NS(message=NS(content="assistant-private-answer", tool_calls=None), finish_reason="stop")],
     )
 
-    def streamed(kwargs, on_first_delta):
+    def streamed(kwargs, on_first_delta, *, on_stream_options_rejected):
         on_first_delta()
         return response
 
@@ -127,4 +127,48 @@ def test_default_retries_emit_sanitized_attempts_under_one_logical_request(monke
     assert post[0]["ended_at"] <= post[1]["started_at"] <= post[1]["ended_at"] <= post[2]["started_at"]
     assert all(receipt["base_url"] == "http://127.0.0.1:9/v1" for receipt in post)
     assert all(receipt["response_model"] is None and receipt["input_tokens"] is None for receipt in post[:2])
+    assert "-private-" not in repr(post)
+
+
+@pytest.mark.parametrize("finish_reason", ["content_filter", "stop"])
+def test_post_api_request_records_http_200_policy_refusal(monkeypatch, tmp_path, finish_reason):
+    monkeypatch.setattr("agent.model_metadata.get_model_context_length", lambda *a, **kw: 128_000)
+    hooks = []
+    observed_hooks = {"pre_api_request", "post_api_request"}
+
+    def hook(name, **kwargs):
+        if name in observed_hooks:
+            hooks.append((name, kwargs))
+        return []
+
+    monkeypatch.setattr(lifecycle, "has_hook", lambda name: name in observed_hooks)
+    monkeypatch.setattr(lifecycle, "invoke_hook", hook)
+    agent = AIAgent(
+        model="requested", provider="custom", api_key="receipt-private-key", base_url="http://127.0.0.1:9/v1",
+        api_mode="chat_completions", quiet_mode=True, enabled_toolsets=["file"],
+        skip_context_files=True, skip_memory=True, skip_background_review=True, cwd=str(tmp_path),
+    )
+    agent._disable_streaming = True
+    agent.base_url += "?token=url-private-key"
+    response = NS(
+        model="reported", usage=NS(prompt_tokens=12, completion_tokens=3),
+        choices=[NS(finish_reason=finish_reason, message=NS(content=None, tool_calls=None,
+                                                           refusal="provider-private-refusal"))],
+    )
+    monkeypatch.setattr(agent, "_interruptible_api_call", lambda kwargs: response)
+    try:
+        result = agent.run_conversation("user-private-message")
+    finally:
+        agent.close()
+
+    assert result["failure_reason"] == "content_policy_blocked"
+    assert "provider-private-refusal" in result["final_response"]
+    assert [name for name, _ in hooks] == ["pre_api_request", "post_api_request"]
+    pre, post = (payload for _, payload in hooks)
+    assert post["api_request_id"] == pre["api_request_id"]
+    assert post["logical_request_id"] == pre["logical_request_id"]
+    assert post["error_kind"] == "content_policy_blocked"
+    assert post["finish_reason"] == "content_filter"
+    assert post["input_tokens"] == 12
+    assert post["base_url"] == "http://127.0.0.1:9/v1"
     assert "-private-" not in repr(post)

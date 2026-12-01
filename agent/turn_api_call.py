@@ -68,8 +68,8 @@ def _should_stream(agent: Any) -> bool:
 def perform_api_call(
     agent: Any, *, api_kwargs: Any, _original_api_kwargs: Any, _llm_middleware_trace: Any,
     _moa_prepared_request: Any, _retry: Any, thinking_spinner: Any, retry_count: Any,
-    api_call_count: Any, api_request_id: Any, effective_task_id: Any, turn_id: Any,
-    interrupted: Any,
+    api_call_count: Any, api_request_id: Any, logical_request_id: Any, effective_task_id: Any, turn_id: Any,
+    interrupted: Any, on_stream_options_rejected: Any,
 ) -> ApiCallVerdict:
     """Issue the request (see ``_should_stream`` for the streaming decision)."""
     response = None
@@ -95,6 +95,10 @@ def perform_api_call(
                 sanitize_harmony_tokens=agent._is_codex_backend(),
             )
         if _use_streaming:
+            if agent.api_mode == "chat_completions":
+                return agent._interruptible_streaming_api_call(
+                    next_api_kwargs, on_first_delta=_stop_spinner, on_stream_options_rejected=on_stream_options_rejected,
+                )
             return agent._interruptible_streaming_api_call(
                 next_api_kwargs, on_first_delta=_stop_spinner
             )
@@ -108,7 +112,7 @@ def perform_api_call(
             model_name=str(agent.model or ""),
             metadata={
                 "api_mode": agent.api_mode,
-                "api_request_id": api_request_id,
+                "api_request_id": logical_request_id,
                 "call_role": (
                     "delegated"
                     if getattr(agent, "is_subagent", False)

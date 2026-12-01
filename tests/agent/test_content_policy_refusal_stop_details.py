@@ -28,7 +28,8 @@ def test_empty_refusal_reports_stop_details_explanation():
     verdict = handle_content_policy_refusal(
         _agent(), response, TurnRetryState(), thinking_spinner=None, messages=[], api_messages=[], api_kwargs={},
         active_system_prompt=None, conversation_history=[], api_call_count=1, effective_task_id="t", turn_id="u",
-        api_request_id="r", api_start_time=0.0, retry_count=0, max_retries=0,
+        api_request_id="r", logical_request_id="r", api_start_time=0.0, api_duration=1.0,
+        retry_count=0, max_retries=0,
     )
     assert verdict.action == "return"
     assert "classifier halt" in verdict.result["error"]

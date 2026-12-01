@@ -613,12 +613,14 @@ def handle_content_policy_refusal(
     agent: Any, response: Any, _retry: TurnRetryState, *, thinking_spinner: Any,
     messages: List[Dict[str, Any]], api_messages: Any, api_kwargs: Any, active_system_prompt: Any,
     conversation_history: Any, api_call_count: int, effective_task_id: Any, turn_id: Any,
-    api_request_id: Any, api_start_time: float, retry_count: int, max_retries: int,
+    api_request_id: Any, logical_request_id: Any, api_start_time: float, api_duration: float,
+    retry_count: int, max_retries: int,
 ) -> RefusalVerdict:
     """HTTP-200 refusal (``finish_reason`` ``content_filter`` / ``guardrail_intervened``).
     Deterministic for the unchanged prompt — never retried: one configured-fallback try,
     else surface the refusal (explanation may live only in the reasoning channel)."""
     from agent.conversation_loop import _arm_fallback_restart, _content_policy_blocked_result
+    from agent.turn_response_intake import _fire_post_api_request_hook
 
     _refusal_result = normalize_response_for_agent(agent, response)
     _refusal_text = (getattr(_refusal_result, "content", None) or "").strip()
@@ -639,6 +641,12 @@ def handle_content_policy_refusal(
         error_message=_refusal_text or "model declined to respond (content_filter)",
         status_code=None, retry_count=retry_count, max_retries=max_retries, retryable=False,
         reason=FailoverReason.content_policy_blocked.value,
+    )
+    _fire_post_api_request_hook(
+        agent, response, None, "content_filter", api_messages=api_messages, api_call_count=api_call_count,
+        api_duration=api_duration, api_start_time=api_start_time, api_request_id=api_request_id,
+        logical_request_id=logical_request_id, effective_task_id=effective_task_id, turn_id=turn_id,
+        api_mode=agent.api_mode, error_kind=FailoverReason.content_policy_blocked.value,
     )
     stop_thinking_spinner(agent, thinking_spinner)
 

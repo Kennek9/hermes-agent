@@ -29,7 +29,7 @@ def route_server():
             status = {"busy": 429, "overloaded": 503, "timeout": 504}.get(model, 200)
             if model == "strict-stream" and "stream_options" in payload:
                 status = 400
-                body = {"error": {"message": "Unknown field stream_options"}}
+                body = {"error": {"message": "Unknown field stream_options (provider-private-value)"}}
             elif status != 200:
                 body = {"error": {"message": "temporary failure"}}
             elif payload.get("stream") and self.path.endswith("/chat/completions"):
@@ -329,14 +329,36 @@ def test_stale_override_stream_does_not_block_fallback_or_default(
     assert [call[1] for call in requests] == ["stalled-stream", "healthy-stream", "default-model"]
 
 
-def test_override_retries_stream_options_rejection_on_same_target(make_agent, route_server, monkeypatch):
+@pytest.mark.parametrize("scoped", [False, True])
+def test_stream_options_retry_emits_failure_before_reopening_stream(make_agent, route_server, monkeypatch, scoped):
     url, requests = route_server
     monkeypatch.setenv("HERMES_STREAM_RETRIES", "0")
-    agent = make_agent()
+    pre, post = [], []
+    monkeypatch.setattr(lifecycle, "has_hook", lambda name: name in {"pre_api_request", "post_api_request"})
+
+    def hook(name, **payload):
+        if name == "post_api_request":
+            post.append((len(requests), payload))
+        elif name == "pre_api_request":
+            pre.append(payload)
+        return []
+
+    monkeypatch.setattr(lifecycle, "invoke_hook", hook)
+    agent = make_agent(**({} if scoped else {"model": "strict-stream"}))
     agent._disable_streaming = False
-    override = target(url, "strict-stream", fallback_targets=[target(url, "unexpected-fallback")])
-    assert agent.run_conversation("Prompt", model_override=override)["final_response"] == "Chat reply"
+    override = target(url, "strict-stream", fallback_targets=[target(url, "unexpected-fallback")]) if scoped else None
+    assert agent.run_conversation("user-private-prompt", model_override=override)["final_response"] == "Chat reply"
     assert [call[1] for call in requests] == ["strict-stream", "strict-stream"]
+    assert [request_count for request_count, _ in post] == [1, 2]
+    failure, success = (payload for _, payload in post)
+    assert failure["error_kind"] == "format_error"
+    assert success["error_kind"] is None
+    assert failure["api_request_id"] != success["api_request_id"]
+    assert failure["logical_request_id"] == success["logical_request_id"]
+    assert [receipt["api_request_id"] for receipt in pre] == [failure["api_request_id"], success["api_request_id"]]
+    assert failure["ended_at"] <= success["started_at"]
+    assert all(receipt["model"] == "strict-stream" for _, receipt in post)
+    assert "-private-" not in repr(post)
 
 
 @pytest.mark.parametrize("bedrock_default", [True, False])
@@ -422,3 +444,99 @@ def test_bedrock_stream_deadline_triggers_fallback_during_live_stream(make_agent
     assert result["final_response"] == "Chat reply"
     assert [call[1] for call in requests] == ["healthy-stream"]
     assert "Bedrock late delta" not in "".join(delta for delta in deltas if delta)
+
+
+@pytest.mark.parametrize("late_denial", [False, True])
+def test_bedrock_iam_denial_keeps_default_route_streaming(make_agent, monkeypatch, late_denial):
+    from botocore.exceptions import ClientError
+
+    from agent import bedrock_adapter, chat_completion_helpers
+
+    entered = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    converse_calls = []
+    denial = ClientError({"Error": {
+        "Code": "AccessDeniedException",
+        "Message": "User is not authorized to perform: bedrock:InvokeModelWithResponseStream",
+    }}, "ConverseStream")
+    default_model = "us.amazon.nova-lite-v1:0"
+
+    def converse_stream(**kwargs):
+        if kwargs["modelId"] != default_model:
+            entered.set()
+            if late_denial:
+                assert release.wait(5)
+            raise denial
+        return {"stream": iter((
+            {"contentBlockDelta": {"delta": {"text": "Default stream"}}},
+            {"messageStop": {"stopReason": "end_turn"}},
+        ))}
+
+    def converse(**kwargs):
+        converse_calls.append(kwargs["modelId"])
+        return {"output": {"message": {"role": "assistant", "content": [{"text": "Non-streaming"}]}},
+                "stopReason": "end_turn"}
+
+    original_worker = chat_completion_helpers._BedrockStream._worker
+
+    def track_worker(stream):
+        try:
+            original_worker(stream)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(chat_completion_helpers._BedrockStream, "_worker", track_worker)
+    monkeypatch.setattr(bedrock_adapter, "_get_bedrock_runtime_client", lambda region: SimpleNamespace(
+        converse=converse, converse_stream=converse_stream,
+    ))
+    agent = make_agent(provider="bedrock", api_mode="bedrock_converse", model=default_model,
+                       base_url="https://bedrock-runtime.us-east-1.amazonaws.com", api_key="aws-sdk")
+    agent._disable_streaming = False
+    converse_calls.clear()  # Exclude the constructor's context-length probe.
+    override_model = "us.amazon.nova-pro-v1:0"
+    override = {"provider": "bedrock", "api_mode": "bedrock_converse",
+                "model": override_model, "max_latency_ms": 250 if late_denial else 2000}
+    try:
+        if late_denial:
+            with pytest.raises(TurnModelError, match="timeout"):
+                agent.run_conversation("Prompt", model_override=override)
+        else:
+            assert agent.run_conversation("Prompt", model_override=override)["final_response"] == "Non-streaming"
+        assert entered.is_set()
+        assert agent.model == default_model
+    finally:
+        release.set()
+        assert finished.wait(5)
+    expected = [] if late_denial else [override_model]
+    assert converse_calls == expected
+    assert agent._disable_streaming is False
+    assert agent.run_conversation("Next prompt")["final_response"] == "Default stream"
+    assert converse_calls == expected
+
+
+def test_bedrock_poll_rejects_late_result_from_already_finished_worker(make_agent, monkeypatch):
+    from agent import chat_completion_helpers as helpers
+
+    agent = make_agent()
+    agent._turn_model_route = SimpleNamespace(timeout=0.25)
+    stream = helpers._BedrockStream(agent, {"modelId": "test-model"}, None)
+    now = 0.0
+
+    def finish():
+        nonlocal now
+        now = 0.3
+        stream.result["response"] = object()
+
+    class JoinedThread(threading.Thread):
+        def start(self):
+            super().start()
+            self.join()
+
+    monkeypatch.setattr(stream, "_worker", finish)
+    monkeypatch.setattr(helpers, "threading", SimpleNamespace(Thread=JoinedThread))
+    monkeypatch.setattr(helpers, "time", SimpleNamespace(monotonic=lambda: now))
+
+    with pytest.raises(TimeoutError, match="latency budget"):
+        stream._poll()
+    assert stream.cancelled.is_set()

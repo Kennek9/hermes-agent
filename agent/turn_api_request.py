@@ -221,7 +221,7 @@ class TurnModelRoute:
         for name in (
             "reasoning_config", "request_overrides", "_use_prompt_caching", "_use_native_cache_layout",
             "_turn_qa_effort", "_turn_qa_model", "_reasoning_effort_rejected", "_reasoning_disable_rejected",
-            "_stream_options_unsupported",
+            "_stream_options_unsupported", "_disable_streaming",
             "_consecutive_stale_streams", "_bedrock_region", "_bedrock_guardrail_config",
         ):
             self.defaults[name] = getattr(agent, name, _MISSING)
@@ -250,6 +250,7 @@ class TurnModelRoute:
                 key = self.target.credential()
                 # Stale streams count against the active target, including after a fallback.
                 agent._consecutive_stale_streams = 0
+                agent._disable_streaming = self.defaults["_disable_streaming"] is True
             provider, url, mode, credential = self.target.resolve(self.defaults, key)
             model = self.target.model
             mode, url, caps = _resolve_switch_destination(agent, model, provider, url, mode, None, agent.provider, provider)

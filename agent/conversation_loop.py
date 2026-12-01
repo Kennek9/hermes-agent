@@ -40,7 +40,7 @@ from agent.turn_retry_state import TurnRetryState
 # skewed phase mid-turn.
 from agent.turn_api_call import handle_api_interrupt, nous_rate_limit_guard, perform_api_call
 from agent.turn_api_error import handle_api_error
-from agent.turn_api_request import build_api_request
+from agent.turn_api_request import _fire_pre_api_request_hook, build_api_request
 from agent.turn_failure_copy import FAILED_TURN_DISPLAY_KIND, failed_turn_notice, site_copy
 from agent.turn_final_response import finish_text_response
 from agent.turn_finalizer import finalize_turn
@@ -54,7 +54,7 @@ from agent.turn_loop_errors import handle_outer_loop_error
 from agent.turn_preflight_gate import run_preflight_gate
 from agent.turn_request_assembly import assemble_api_request
 from agent.turn_response_check import check_api_response
-from agent.turn_response_intake import normalize_model_response
+from agent.turn_response_intake import _fire_post_api_request_hook, normalize_model_response
 from agent.turn_tool_round import run_tool_round
 from hermes_logging import set_session_context
 from tools.skill_provenance import set_current_write_origin
@@ -1424,22 +1424,48 @@ def _run_api_retry_loop(agent, s: _LoopState) -> Optional[Dict[str, Any]]:
 
     Returns a turn result dict when a phase ends the turn, else None once the loop is left
     (success, a restart armed on ``s._retry``, interrupt, or retries exhausted)."""
+    def begin_attempt():
+        s.api_attempt_count += 1
+        # Keep the first attempt's ID stable for existing hook consumers.
+        s.api_request_id = (
+            s.logical_request_id if s.api_attempt_count == 1
+            else f"{s.logical_request_id}:attempt:{s.api_attempt_count}"
+        )
+        s.api_start_time = time.time()
+
+    def on_stream_options_rejected():
+        from agent.error_classifier import FailoverReason
+
+        agent._last_api_finished_tick = time.monotonic()
+        _fire_post_api_request_hook(
+            agent, None, None, None, api_messages=s.api_messages, api_call_count=s.api_call_count,
+            api_duration=time.time() - s.api_start_time, api_start_time=s.api_start_time,
+            api_request_id=s.api_request_id, logical_request_id=s.logical_request_id,
+            effective_task_id=s.effective_task_id, turn_id=s.turn_id, api_mode=agent.api_mode,
+            error_kind=FailoverReason.format_error.value,
+        )
+        begin_attempt()
+        agent._last_api_finished_tick = None
+        _fire_pre_api_request_hook(
+            agent, s.api_kwargs, s.api_messages, s._llm_middleware_trace, messages=s.messages,
+            original_user_message=s.original_user_message, approx_tokens=s.approx_tokens,
+            total_chars=s.total_chars, retry_count=s.retry_count, api_call_count=s.api_call_count,
+            api_request_id=s.api_request_id, logical_request_id=s.logical_request_id,
+            api_start_time=s.api_start_time, effective_task_id=s.effective_task_id, turn_id=s.turn_id,
+        )
+        agent._last_api_started_tick = time.monotonic()
+
     while s.retry_count < s.max_retries:
         _ng = _run_phase(nous_rate_limit_guard, agent, s)
         if _ng.action == "return":
             return _ng.result
         if _ng.action == "break":
             return None
-        s.api_attempt_count += 1
-        # Keep the first attempt's ID stable for existing hook consumers.
-        s.api_request_id = agent._current_api_request_id = (
-            s.logical_request_id if s.api_attempt_count == 1
-            else f"{s.logical_request_id}:attempt:{s.api_attempt_count}"
-        )
-        s.api_start_time = time.time()
+        begin_attempt()
         try:
             _run_phase(build_api_request, agent, s)
-            if _run_phase(perform_api_call, agent, s).action == "break":
+            _call = _run_phase(perform_api_call, agent, s, on_stream_options_rejected=on_stream_options_rejected)
+            if _call.action == "break":
                 return None
             _rc = _run_phase(check_api_response, agent, s)
             if _rc.action == "return":
@@ -1585,6 +1611,7 @@ def _run_conversation_turn(
         s.retry_count, s.max_retries = 0, agent._api_max_retries
         s._retry, s.finish_reason, s.response, s.api_kwargs = TurnRetryState(), "stop", None, None
         request_id = f"{s.turn_id}:api:{s.api_call_count}"
+        agent._current_api_request_id = request_id  # Relay and tool hooks correlate the logical call.
         if request_id != s.logical_request_id:
             s.logical_request_id, s.api_attempt_count = request_id, 0
         if getattr(agent, "_turn_model_route", None) is not None:
